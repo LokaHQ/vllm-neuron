@@ -158,11 +158,13 @@ def main():
     ap.add_argument("--start", type=int, default=1100, help="start_pos of the (first) span")
     ap.add_argument("--hot", type=int, default=-1, help="route every row to this many local experts (-1: random)")
     ap.add_argument("--warmup", type=int, default=5)
-    ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--synced", type=int, default=5)
     ap.add_argument("--in-flight", type=int, default=4, help="launches outstanding at most")
-    ap.add_argument("--rounds", type=int, default=1,
-                    help="timed rounds of --iters launches; pipelined_ms is their median")
+    ap.add_argument("--rounds", type=int, default=5,
+                    help="timed rounds of --iters launches; pipelined_ms is their median "
+                         "(100 x 5 kept 21 processes within 4%% on c2 decode; "
+                         "single 30-launch rounds ranged 0.57-0.85 ms)")
     ap.add_argument("--shared-split", type=int, choices=(0, 1), default=None,
                     help="pass the rank's shared-expert slice (default: 1 with the tuned "
                          "kernels, which the deployment runs that way; 0 with "
