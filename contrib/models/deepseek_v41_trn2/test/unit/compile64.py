@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--hot", type=int, default=-1)
     ap.add_argument("--world", type=int, default=64, choices=(1, 64))
     ap.add_argument("--shared-split", type=int, choices=(0, 1), default=1)
+    ap.add_argument("--moe", default="ep64", choices=("ep64", "tp8"))
     args = ap.parse_args()
 
     named, _ = build_inputs(args, DeepseekV41Config())
@@ -43,7 +44,7 @@ def main():
     names = list(inspect.signature(func).parameters)
     t0 = time.perf_counter()
     res = compile_only(kernel, *[named[n] for n in names], grid=2)
-    print(f"COMPILED {args.arch}/{args.phase} T={args.T} world={args.world} module={func.__module__} "
+    print(f"COMPILED {args.arch}/{args.phase} T={args.T} moe={args.moe} world={args.world} module={func.__module__} "
           f"in {time.perf_counter() - t0:.1f}s -> {type(res).__name__}", flush=True)
     return 0
 
