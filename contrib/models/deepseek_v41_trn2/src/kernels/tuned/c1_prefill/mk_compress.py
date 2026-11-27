@@ -387,9 +387,18 @@ def index_topk_rows(sc_hbm, clen_hbm, sc16_hbm, topk_hbm, c0, n, read_len, topk,
         snake = nl.ndarray((PT, n16), dtype=nl.bfloat16, buffer=nl.sbuf)
         if rows < 8:
             nisa.memset(snake, NEG_BOUND)
-        for q in range(rows):
-            nisa.dma_copy(dst=snake[16 * q : 16 * q + 16, 0:n16],
-                          src=sc16_hbm.ap(pattern=[[1, 16], [16, n16]], offset=(g * 8 + q) * read_len))
+        # snake[16 q + p, c] = sc16[g*8 + q, 16 c + p]: the rows' 16-element runs land one
+        # a partition (x[cl, q, p], 32-byte DMA elements, not one 2-byte element each),
+        # and one PE transpose a 128-column block puts (q, p) on the partitions
+        for cb in range(0, n16, PT):
+            w = min(PT, n16 - cb)
+            x = nl.ndarray((PT, 8, 16), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.dma_copy(dst=x[0:w, 0:rows, :],
+                          src=sc16_hbm.ap(pattern=[[16, w], [read_len, rows], [1, 16]],
+                                          offset=g * 8 * read_len + 16 * cb))
+            tp = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp[0 : 16 * rows, 0:w], data=x.reshape((PT, PT))[0:w, 0 : 16 * rows])
+            nisa.tensor_copy(dst=snake[0 : 16 * rows, cb : cb + w], src=tp[0 : 16 * rows, 0:w])
         vals = nl.ndarray((PT, topk), dtype=nl.bfloat16, buffer=nl.sbuf)
         idx = nl.ndarray((PT, topk), dtype=nl.uint32, buffer=nl.sbuf)
         nisa.topk(val_dst=vals, idx_dst=idx, src=snake, n=read_len, sorted=False)
