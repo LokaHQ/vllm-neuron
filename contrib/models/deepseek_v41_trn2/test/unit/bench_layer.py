@@ -12,7 +12,8 @@ reference, keeps every input on the device and times the kernel:
 
   * `pipelined_ms`: `--iters` launches back to back with at most `--in-flight`
     outstanding, as the model launches them (the larger of host issue time and
-    device time a launch).
+    device time a launch); with `--rounds N`, the median of N such rounds (each
+    round in `pipelined_rounds_ms`).
   * `issue_ms`: the host time inside each of those launch calls. When it is well
     below `pipelined_ms`, the loop waits on the device and `pipelined_ms` is the
     device time; when it is close, the host sets the pace.
@@ -160,6 +161,8 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--synced", type=int, default=5)
     ap.add_argument("--in-flight", type=int, default=4, help="launches outstanding at most")
+    ap.add_argument("--rounds", type=int, default=1,
+                    help="timed rounds of --iters launches; pipelined_ms is their median")
     ap.add_argument("--shared-split", type=int, choices=(0, 1), default=None,
                     help="pass the rank's shared-expert slice (default: 1 with the tuned "
                          "kernels, which the deployment runs that way; 0 with "
@@ -213,11 +216,14 @@ def main():
     copy_s = time.perf_counter() - t0
 
     issue.clear()
-    t0 = time.perf_counter()
-    for _ in range(args.iters):
-        launch()
-    drain()
-    pipelined_ms = (time.perf_counter() - t0) / args.iters * 1e3
+    rounds = []
+    for _ in range(args.rounds):
+        t0 = time.perf_counter()
+        for _ in range(args.iters):
+            launch()
+        drain()
+        rounds.append((time.perf_counter() - t0) / args.iters * 1e3)
+    pipelined_ms = sorted(rounds)[len(rounds) // 2]
     issue_ms = sum(issue) / len(issue) * 1e3
 
     synced = []
@@ -232,7 +238,8 @@ def main():
         kernel_module=func.__module__,
         mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),
         heads=TP64_HEADS, ogroups=TP64_OGROUPS, n_local=TP64_NLOCAL,
-        iters=args.iters, in_flight=args.in_flight, pipelined_ms=round(pipelined_ms, 4),
+        iters=args.iters, rounds=args.rounds, in_flight=args.in_flight,
+        pipelined_ms=round(pipelined_ms, 4), pipelined_rounds_ms=[round(r, 4) for r in rounds],
         issue_ms=round(issue_ms, 4),
         synced_ms=[round(s, 4) for s in synced], copy_ms=round(copy_s * 1e3, 4),
         compile_s=round(compile_s, 1),
