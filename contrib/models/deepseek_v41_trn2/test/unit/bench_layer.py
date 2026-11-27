@@ -143,12 +143,28 @@ def build_inputs(args, cfg):
         sh_w2=kb16(p["sh_w2"], p["sh_s2"]),
         groups_attn=groups, groups_world=groups, flags=(B, win, 9, 0),
     )
-    if args.shared_split:
+    if getattr(args, "shared_split", 0):
         # A TP=64 rank reads member 0's slice of its 8-rank attention group's shared
         # expert (`mk_model._build_shared_split`), 1/6 of the whole weights.
         from deepseek_v41 import mk_model
 
         named.update(mk_model.shared_slices(named["sh_w1"], named["sh_w3"], named["sh_w2"], 8, 0))
+    if getattr(args, "moe", "ep64") == "tp8":
+        # The TP8EP8 decode MoE a TP=64 rank runs at <= DEEPSEEK_V41_MOE_TP8_MAX_SEQS
+        # sequences (`mk_tp8.build`): rank 0's 54 chunk records -- chunk 0 of each of its
+        # group's 48 experts, then the 9th chunk of its own 6 -- and each chunk's expert id.
+        # Every member's experts reuse this rank's 6 (timing only: the bytes and the
+        # routing set the cost, not the values; at one rank the output is a partial sum).
+        from deepseek_v41 import mk_tp8
+        from deepseek_v41.kernels import moe_tp8
+
+        assert args.phase == "decode", "the TP8EP8 MoE is a decode path"
+        st = {k: named[k] for k in ("w1", "s1", "w3", "s3", "w2", "s2")}
+        experts, _cols, _owners = moe_tp8.chunk_layout(TP64_NLOCAL, 0, list(range(moe_tp8.TP)))
+        chunks = [mk_tp8._chunk(st, c % TP64_NLOCAL, 0) for c in range(moe_tp8.TP * TP64_NLOCAL)]
+        chunks += [mk_tp8._chunk(st, e, moe_tp8.CHUNKS - 1) for e in range(TP64_NLOCAL)]
+        named.update(mk_tp8.pack_records(chunks))
+        named["expert_lo"] = torch.tensor([[float(e) for e in experts] + [-1.0]], dtype=torch.float32)
     return named, read_len
 
 
@@ -191,6 +207,9 @@ def main():
                     help="pass the rank's shared-expert slice (default: 1 with the tuned "
                          "kernels, which the deployment runs that way; 0 with "
                          "DEEPSEEK_V41_MK_TUNED=0, as the 2026-10-25 profile ran)")
+    ap.add_argument("--moe", default="ep64", choices=("ep64", "tp8"),
+                    help="decode MoE layout: ep64 (6 whole experts a rank; > 4 sequences) or "
+                         "tp8 (TP8EP8 chunk records, what <= 4 sequences run, `kernels/moe_tp8`)")
     ap.add_argument("--json", default=None)
     ap.add_argument("--save-out", default=None,
                     help="save the first launch's outputs and written caches (torch.save) "
@@ -272,7 +291,7 @@ def main():
 
     rec = dict(
         arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start,
-        hot=args.hot, shared_split=args.shared_split, read_len=read_len,
+        hot=args.hot, shared_split=args.shared_split, moe=args.moe, read_len=read_len,
         kernel_module=func.__module__,
         mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),
         heads=TP64_HEADS, ogroups=TP64_OGROUPS, n_local=TP64_NLOCAL,
