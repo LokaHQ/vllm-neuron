@@ -25,9 +25,12 @@ times leave out the collective waits a TP=64 step has. MoE work depends on routi
 experts (`--hot 0`: none), the default keeps `test_layer.py`'s random routing.
 
 Prints one JSON line prefixed `BENCH `; `--json PATH` appends it to a file.
+`--save-out PATH` saves what the first launch produced (every output and every cache
+the kernel writes) with a digest of its inputs, for `diff_outputs.py`.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -149,6 +152,25 @@ def build_inputs(args, cfg):
     return named, read_len
 
 
+#: The kernel arguments a layer writes in place (KV, compressed, index and pool caches).
+CACHES = ("window_kv_cache", "compress_kv_cache", "index_k_cache", "pool_kv", "pool_score")
+
+
+def inputs_digest(names, named):
+    """SHA-256 over every kernel argument in order (tensor bytes, other values' repr), so
+    two `--save-out` files can only be compared when the kernel saw the same inputs."""
+    h = hashlib.sha256()
+    for n in names:
+        v = named[n]
+        h.update(n.encode())
+        if isinstance(v, torch.Tensor):
+            h.update(str((tuple(v.shape), v.dtype)).encode())
+            h.update(v.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+        else:
+            h.update(repr(v).encode())
+    return h.hexdigest()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", default="c2", choices=sorted(layer_kernel.ARCH))
@@ -170,6 +192,9 @@ def main():
                          "kernels, which the deployment runs that way; 0 with "
                          "DEEPSEEK_V41_MK_TUNED=0, as the 2026-10-25 profile ran)")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--save-out", default=None,
+                    help="save the first launch's outputs and written caches (torch.save) "
+                         "for diff_outputs.py")
     args = ap.parse_args()
     assert -1 <= args.hot <= TP64_NLOCAL
     if args.shared_split is None:
@@ -182,6 +207,7 @@ def main():
     kernel = layer_kernel.KERNELS[(args.arch, args.phase)]
     func = kernel.func if hasattr(kernel, "func") else kernel
     names = list(inspect.signature(func).parameters)
+    inputs_sha256 = inputs_digest(names, named)
     dev = [to_dev(named[n]) if isinstance(named[n], torch.Tensor) else named[n] for n in names]
     entry = _entry(kernel, 2)
 
@@ -190,6 +216,16 @@ def main():
     first = out[0].cpu()
     compile_s = time.perf_counter() - t0
     assert not torch.isnan(first.float()).any(), "kernel output has NaNs"
+    if args.save_out:
+        # what the first launch produced, for `diff_outputs.py`: every output and every
+        # cache the kernel writes in place
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        torch.save(dict(
+            inputs_sha256=inputs_sha256, arch=args.arch, phase=args.phase,
+            kernel_module=func.__module__,
+            outputs=[o.cpu() for o in outs],
+            caches={n: dev[names.index(n)].cpu() for n in CACHES if n in names},
+        ), args.save_out)
 
     # The runtime queues a few executions only (`Execution Queue Full` past it), so keep
     # at most `--in-flight` outstanding the way `mk_model._throttle` does: read back the
