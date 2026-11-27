@@ -53,14 +53,14 @@ def main(path):
     rows = [json.loads(l) for l in open(path) if l.strip()]
     groups = collections.defaultdict(dict)
     for r in rows:
-        key = (r["mk_tuned"], r["phase"], r["T"], r["spans"], r["start"], r["hot"])
+        key = (r["mk_tuned"], r.get("shared_split", 0), r["phase"], r["T"], r["spans"], r["start"], r["hot"])
         groups[key][r["arch"]] = r  # the last result of an archetype wins
     ref = report_tables()
     for key in sorted(groups):
-        tuned, phase, T, spans, start, hot = key
+        tuned, split, phase, T, spans, start, hot = key
         g = groups[key]
         sec = ref.get(SECTIONS.get((phase, T, spans)))
-        print(f"\n## MK_TUNED={tuned} {phase} T={T} spans={spans} start={start} hot={hot}")
+        print(f"\n## MK_TUNED={tuned} shared_split={split} {phase} T={T} spans={spans} start={start} hot={hot}")
         hdr = f"{'archetype':18} {'layers':>6} {'bench ms':>9} {'synced ms':>9}"
         if sec:
             hdr += f" {'profile ms':>10} {'non-CC ms':>9} {'bench/nonCC':>11}"

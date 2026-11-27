@@ -139,6 +139,12 @@ def build_inputs(args, cfg):
         sh_w2=kb16(p["sh_w2"], p["sh_s2"]),
         groups_attn=groups, groups_world=groups, flags=(B, win, 9, 0),
     )
+    if args.shared_split:
+        # A TP=64 rank reads member 0's slice of its 8-rank attention group's shared
+        # expert (`mk_model._build_shared_split`), 1/6 of the whole weights.
+        from deepseek_v41 import mk_model
+
+        named.update(mk_model.shared_slices(named["sh_w1"], named["sh_w3"], named["sh_w2"], 8, 0))
     return named, read_len
 
 
@@ -154,9 +160,15 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--synced", type=int, default=5)
     ap.add_argument("--in-flight", type=int, default=4, help="launches outstanding at most")
+    ap.add_argument("--shared-split", type=int, choices=(0, 1), default=None,
+                    help="pass the rank's shared-expert slice (default: 1 with the tuned "
+                         "kernels, which the deployment runs that way; 0 with "
+                         "DEEPSEEK_V41_MK_TUNED=0, as the 2026-10-25 profile ran)")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
     assert -1 <= args.hot <= TP64_NLOCAL
+    if args.shared_split is None:
+        args.shared_split = int(os.environ.get("DEEPSEEK_V41_MK_TUNED", "1") != "0")
 
     import inspect
 
@@ -216,7 +228,8 @@ def main():
 
     rec = dict(
         arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start,
-        hot=args.hot, read_len=read_len, kernel_module=func.__module__,
+        hot=args.hot, shared_split=args.shared_split, read_len=read_len,
+        kernel_module=func.__module__,
         mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),
         heads=TP64_HEADS, ogroups=TP64_OGROUPS, n_local=TP64_NLOCAL,
         iters=args.iters, in_flight=args.in_flight, pipelined_ms=round(pipelined_ms, 4),
