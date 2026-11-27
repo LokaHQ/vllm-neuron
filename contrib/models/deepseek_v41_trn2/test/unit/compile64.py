@@ -8,6 +8,7 @@ real deployment (8-rank attention groups, the 64-rank world) and compiles the ke
 through lite's `compile_nki` on meta tensors (`kharness.compile_only`): no device, no
 other ranks. A kernel that compiles here has the shapes and collectives of rank 0
 on a trn2.48xlarge. `--world 1` compiles the one-rank variant `bench_layer.py` runs.
+`--draft B` compiles the drafter for B sequences instead (`bench_draft.py`'s inputs).
 """
 
 import argparse
@@ -20,6 +21,7 @@ from deepseek_v41.config import DeepseekV41Config
 from deepseek_v41.kernels import layer_kernel
 from deepseek_v41 import mk_host
 from bench_layer import build_inputs
+import bench_draft
 
 
 def main():
@@ -33,18 +35,25 @@ def main():
     ap.add_argument("--world", type=int, default=64, choices=(1, 64))
     ap.add_argument("--shared-split", type=int, choices=(0, 1), default=1)
     ap.add_argument("--moe", default="ep64", choices=("ep64", "tp8"))
+    ap.add_argument("--draft", type=int, default=0, help="B > 0: the drafter for B sequences, not a layer")
+    ap.add_argument("--L", type=int, default=6, help="--draft: main rows a sequence")
     args = ap.parse_args()
 
-    named, _ = build_inputs(args, DeepseekV41Config())
+    if args.draft:
+        args.B = args.draft
+        named, kernel = bench_draft.build_inputs(args, DeepseekV41Config())
+    else:
+        named, _ = build_inputs(args, DeepseekV41Config())
+        kernel = layer_kernel.KERNELS[(args.arch, args.phase)]
     if args.world == 64:
         named["groups_attn"] = mk_host.replica_groups(64, 8)
         named["groups_world"] = mk_host.replica_groups(64, 64)
-    kernel = layer_kernel.KERNELS[(args.arch, args.phase)]
     func = kernel.func if hasattr(kernel, "func") else kernel
     names = list(inspect.signature(func).parameters)
     t0 = time.perf_counter()
     res = compile_only(kernel, *[named[n] for n in names], grid=2)
-    print(f"COMPILED {args.arch}/{args.phase} T={args.T} moe={args.moe} world={args.world} module={func.__module__} "
+    what = f"draft B={args.draft}" if args.draft else f"{args.arch}/{args.phase} T={args.T}"
+    print(f"COMPILED {what} moe={args.moe} world={args.world} module={func.__module__} "
           f"in {time.perf_counter() - t0:.1f}s -> {type(res).__name__}", flush=True)
     return 0
 
