@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--spans", type=int, default=1)
     ap.add_argument("--start", type=int, default=1100)
     ap.add_argument("--hot", type=int, default=-1)
+    ap.add_argument("--stage", type=int, default=9)
     ap.add_argument("--world", type=int, default=64, choices=(1, 64))
     ap.add_argument("--shared-split", type=int, choices=(0, 1), default=1)
     ap.add_argument("--moe", default="ep64", choices=("ep64", "tp8"))
