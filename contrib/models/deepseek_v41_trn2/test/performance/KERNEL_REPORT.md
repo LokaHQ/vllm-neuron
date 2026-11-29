@@ -12,8 +12,8 @@ and serving throughput are not measured here.*
 
 ## Summary
 
-Each change was checked against its parent commit on the same seeded inputs. All four give
-**bit-identical** outputs and written caches.
+Each change was checked against its parent commit on the same seeded inputs. The first four give
+**bit-identical** outputs and written caches; the blocked prefill attention (section 3) does not.
 
 | Change | Commit | Outputs | Measured |
 |---|---|---|---|
@@ -21,6 +21,7 @@ Each change was checked against its parent commit on the same seeded inputs. All
 | Indexer scores 128 // nh tokens a matmul | `d2b6aa9` | bit-identical | `c1_index` prefill 2048@6144: 2.25× |
 | Indexer top-k layout from 32-byte DMA runs + a PE transpose | `ca362ab` | bit-identical | same cell, on top: 1.95× (both: 4.41×) |
 | Drafter GEMMs through the tuned `c2_decode` `mk_gemm` | `8b90a90` | bit-identical | `draft_decode` B=1 1.13×, `draft_decode_batched` B=10 1.06× |
+| Prefill attention by 128-token query blocks | `15a7a8a` | close; after the fp8 o-projection, different by fp8 rounding | 40-layer prefill: 512 tokens 1.24×, 1k 1.15×, 8k 1.007× |
 
 With both indexer changes, the layers that run the indexer no longer slow down as the context
 grows: an 8k prompt's 40 layer kernels take **2147 ms instead of 3262 ms (1.52×)**, and a 1k
@@ -189,6 +190,55 @@ attention body (`tuned/c2_decode/mk_common.py`, `attn_token_body`) is 38-51% of 
 time. Each of a sequence's 6 rows gathers its own ~640 keys and transposes them on the PE, although
 the 6 rows share nearly all of them. At bs1 it is 6%, and the GEMM weight path leads (`mk_gemm`
 17.5%).
+
+## 3. Prefill attention by 128-token query blocks (`15a7a8a`): not bit-identical
+
+In a prefill step a window layer's tokens attend to their 128-row windows, and when
+read_len <= index_topk a compressed layer's tokens also attend to every live compressed row: window
+layers at every chunk, `c2`-type layers for prompts up to 1k tokens, `c1`-type layers up to 512. The
+per-token loop gathers and transposes those rows once a token. `attn_blocks` takes 128 query tokens
+a block: it transposes the window band (contiguous rows, no gather) once a block and the compressed
+rows once a kernel, and runs every head's QK and PV with the block's tokens on the partitions. Other
+cases keep the per-token loop. `--stage 4` on `bench_layer.py` / `compile64.py` returns the attention
+output alone, before the o-projection.
+
+The scores, row maxima, exponentials and P are the per-token values; the softmax denominator and the
+PV sum add the same terms in another order, so the output differs in the last bits:
+
+- **Attention output** (`--stage 4`): CLOSE, relative L2 1.4e-6 to 2.1e-5 (`c2` 1k, `window` 1k,
+  `c1` and `c1_index` at 512). Device time to the end of attention: `c2` 1k 3.65 → 1.42 ms (2.57×),
+  `window` 1k 2.42 → 1.31 ms (1.85×), `c1` 512 1.86 → 0.81 ms (2.31×).
+- **Whole layer, window layers**: CLOSE, relative L2 8.8e-6 to 2.5e-4.
+- **Whole layer, compressed layers**: DIFFERENT, relative L2 1.8e-3 to 2.8e-3 (1% of elements at
+  `c2` 1k). The o-projection rounds its input to fp8, which turns one-bf16-step differences into whole
+  fp8 steps. Against the fp32 CPU reference the error is unchanged: `stream_out` relative L2 4.922e-2
+  blocked against 4.923e-2 per-token at `c2` 1k (rank 0), and 4.088 / 4.519 / 3.916 / 3.765e-2 against
+  4.088 / 4.519 / 3.917 / 3.766e-2 on the 4 ranks at `c1_index` 512.
+
+Device time, whole layer:
+
+| Cell | Per-token | Blocked | Speedup | Outputs |
+|---|---:|---:|---:|---|
+| `c2` prefill 1000@0 (part-filled last block) | 7.09 ms | 4.99 ms | 1.42× | different, fp8 kind (2.0e-3) |
+| `c1_index` prefill 512@0 | 5.32 | 4.29 | 1.24× | different, fp8 kind (1.8e-3) |
+| `window` prefill 1024@0 | 5.81 | 4.86 | 1.20× | close (8.8e-6) |
+| `window` prefill 2048@6144 (an 8k prompt's last chunk) | 9.82 | 7.94 | 1.24× | close (2.5e-4) |
+| `window` prefill 1999@6144 (part-filled last block) | 9.86 | 7.97 | 1.24× | close (2.3e-4) |
+| `window_engram` prefill 2048@6144 | 16.79 | 14.83 | 1.13× | close (2.7e-5) |
+| `c2` prefill 2048@6144 (stays per-token) | 12.13 | 12.13 | 1.00× | identical |
+
+40 layers, pipelined, against section 2's kernels:
+
+| Prompt | Per-token | Blocked | Speedup |
+|---|---:|---:|---:|
+| 512 tokens (every layer blocked) | 184.4 ms | 149.2 ms | 1.24× |
+| 1k | 304.5 ms | 265.3 ms | 1.15× |
+| 8k (only the two window layers blocked) | 2146.7 ms | 2131.9 ms | 1.007× |
+
+Where the CPU reference fails at these cells, it is an `ffn_pre` check just over its 5e-3 tolerance,
+and the per-token kernel fails it on the same rank with the same or nearly the same value (5.035e-3
+against 5.037e-3 at `window` 1k). All 49 TP=64 kernels compile. Because the outputs are not bit-identical, this change needs the
+accuracy test on a trn2.48xlarge before it is adopted.
 
 ## Limits
 
