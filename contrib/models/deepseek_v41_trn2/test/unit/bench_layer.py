@@ -246,9 +246,27 @@ def main():
             caches={n: dev[names.index(n)].cpu() for n in CACHES if n in names},
         ), args.save_out)
 
+    rec = dict(
+        arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start,
+        hot=args.hot, shared_split=args.shared_split, moe=args.moe, read_len=read_len,
+        kernel_module=func.__module__,
+        mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),
+        heads=TP64_HEADS, ogroups=TP64_OGROUPS, n_local=TP64_NLOCAL,
+        iters=args.iters, rounds=args.rounds, in_flight=args.in_flight,
+    )
+    rec.update(time_launches(entry, dev, args))
+    rec.update(compile_s=round(compile_s, 1))
+    report(rec, args.json)
+    return 0
+
+
+def time_launches(entry, dev, args):
+    """`pipelined_ms`, its rounds, `issue_ms`, `synced_ms` and `copy_ms` (see the module
+    docstring) of `entry(*dev)`, with `args`' `--warmup`, `--iters`, `--rounds`, `--synced`
+    and `--in-flight`. Output 1 of a launch must be small (it is read back to wait)."""
     # The runtime queues a few executions only (`Execution Queue Full` past it), so keep
     # at most `--in-flight` outstanding the way `mk_model._throttle` does: read back the
-    # oldest launch's small `ffn_pre` output, which waits for it and every earlier one.
+    # oldest launch's small output, which waits for it and every earlier one.
     pending, issue = [], []
 
     def launch():
@@ -288,25 +306,20 @@ def main():
         t0 = time.perf_counter()
         entry(*dev)[1].cpu()
         synced.append((time.perf_counter() - t0 - copy_s) * 1e3)
-
-    rec = dict(
-        arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start,
-        hot=args.hot, shared_split=args.shared_split, moe=args.moe, read_len=read_len,
-        kernel_module=func.__module__,
-        mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),
-        heads=TP64_HEADS, ogroups=TP64_OGROUPS, n_local=TP64_NLOCAL,
-        iters=args.iters, rounds=args.rounds, in_flight=args.in_flight,
+    return dict(
         pipelined_ms=round(pipelined_ms, 4), pipelined_rounds_ms=[round(r, 4) for r in rounds],
         issue_ms=round(issue_ms, 4),
         synced_ms=[round(s, 4) for s in synced], copy_ms=round(copy_s * 1e3, 4),
-        compile_s=round(compile_s, 1),
     )
+
+
+def report(rec, path):
+    """Print `rec` as the `BENCH ` line; append it to `path` when given."""
     line = json.dumps(rec)
     print("BENCH " + line, flush=True)
-    if args.json:
-        with open(args.json, "a") as fh:
+    if path:
+        with open(path, "a") as fh:
             fh.write(line + "\n")
-    return 0
 
 
 if __name__ == "__main__":
