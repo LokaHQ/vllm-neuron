@@ -141,7 +141,7 @@ def build_inputs(args, cfg):
         w2=kmajor4(p["w2"]), s2=kmajor4(p["s2"]),
         sh_w1=kb16(p["sh_w1"], p["sh_s1"]), sh_w3=kb16(p["sh_w3"], p["sh_s3"]),
         sh_w2=kb16(p["sh_w2"], p["sh_s2"]),
-        groups_attn=groups, groups_world=groups, flags=(B, win, 9, 0),
+        groups_attn=groups, groups_world=groups, flags=(B, win, getattr(args, "stage", 9), 0),
     )
     if getattr(args, "shared_split", 0):
         # A TP=64 rank reads member 0's slice of its 8-rank attention group's shared
@@ -195,6 +195,8 @@ def main():
     ap.add_argument("--spans", type=int, default=1)
     ap.add_argument("--start", type=int, default=1100, help="start_pos of the (first) span")
     ap.add_argument("--hot", type=int, default=-1, help="route every row to this many local experts (-1: random)")
+    ap.add_argument("--stage", type=int, default=9,
+                    help="the kernel's flags stage (9: the whole layer; 4: return the attention output)")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--synced", type=int, default=5)
@@ -247,7 +249,7 @@ def main():
         ), args.save_out)
 
     rec = dict(
-        arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start,
+        arch=args.arch, phase=args.phase, T=args.T, spans=args.spans, start=args.start, stage=args.stage,
         hot=args.hot, shared_split=args.shared_split, moe=args.moe, read_len=read_len,
         kernel_module=func.__module__,
         mk_tuned=os.environ.get("DEEPSEEK_V41_MK_TUNED", "1"),

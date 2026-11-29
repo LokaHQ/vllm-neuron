@@ -70,6 +70,7 @@ from ... import shared_split
 from .mk_common import (
     KTILE,
     PT,
+    attn_blocks,
     attn_index_table,
     attn_token_body,
     attn_tokens_body,
@@ -118,6 +119,9 @@ ATTN_LANES = 16
 ATTN_STACK = 8
 #: Rounds of ATTN_LANES tokens a sparse-attention loop iteration.
 ATTN_UNROLL = 4
+#: Prefill attention by query blocks (`attn_blocks`) where every token attends to its
+#: window and every live compressed row (window layers; `read_len <= index_topk`).
+ATTN_BLOCKED = True
 #: Prefill all-reduces run in column chunks this wide (separate named buffers), so
 #: hc_out works on a chunk while the next ones are still being reduced.
 AR_COLS = 1024
@@ -513,62 +517,68 @@ def _layer(a, arch, phase):
     nisa.core_barrier(data=idxs, cores=(0, 1))
 
     # ------------------------------------------------------------------ 4. sparse attention
-    # Core 0 takes rows [0, h), core 1 rows [T - h, T): equal trip counts, and for an
-    # odd T the middle row is computed by both (identically).
-    ntok = cdiv(T, CORES)
-    tok0 = 0 if pid == 0 else T - ntok
+    if not decode and ATTN_BLOCKED and nspans == 1 and (not ratio or topk == read_len):
+        # every token attends to its window and to every live compressed row: by blocks
+        # of query tokens, the shared rows transposed once a block (`attn_blocks`)
+        attn_blocks(pid, T, q, kvtab, o, a["wv"], row_pos, a["attn_sink"], heads, hd, win, nwin,
+                    read_len if ratio else 0, ratio, scale)
+    else:
+        # Core 0 takes rows [0, h), core 1 rows [T - h, T): equal trip counts, and for an
+        # odd T the middle row is computed by both (identically).
+        ntok = cdiv(T, CORES)
+        tok0 = 0 if pid == 0 else T - ntok
 
-    # ATTN_LANES tokens an iteration: lane g runs rows [base_g, base_g + nlane), the
-    # last lanes clamped back into [0, ntok) (a duplicated row is recomputed
-    # identically), so the trip count is still a function of T alone.
-    lanes = max(1, min(ATTN_LANES, ntok))
-    nlane = cdiv(ntok, lanes)
-    bases = [tok0 + min(g * nlane, ntok - nlane) for g in range(lanes)]
-    # stacks of up to ATTN_STACK lanes (their heads share the partitions)
-    per = max(1, min(ATTN_STACK, PT // heads))
-    ast = [attn_tokens_setup(min(per, lanes - g0), heads, hd, kpad, a["attn_sink"])
-           for g0 in range(0, lanes, per)]
+        # ATTN_LANES tokens an iteration: lane g runs rows [base_g, base_g + nlane), the
+        # last lanes clamped back into [0, ntok) (a duplicated row is recomputed
+        # identically), so the trip count is still a function of T alone.
+        lanes = max(1, min(ATTN_LANES, ntok))
+        nlane = cdiv(ntok, lanes)
+        bases = [tok0 + min(g * nlane, ntok - nlane) for g in range(lanes)]
+        # stacks of up to ATTN_STACK lanes (their heads share the partitions)
+        per = max(1, min(ATTN_STACK, PT // heads))
+        ast = [attn_tokens_setup(min(per, lanes - g0), heads, hd, kpad, a["attn_sink"])
+               for g0 in range(0, lanes, per)]
 
-    # lane-major copies of q / o / idx / idxs: row r of this core's block holds every
-    # lane's row base + r (one q load, one index load, one gather-index load and one
-    # o store a stack and round). The loop runs `unroll` rows an iteration; pad
-    # rows (row count not a multiple) repeat the last row.
-    hw = heads * hd
-    unroll = min(ATTN_UNROLL, nlane)
-    nl2 = cdiv(nlane, unroll)
-    nlp = nl2 * unroll
-    lr0 = pid * nlp
-    tabs = {}
-    for key, src, n, dt in (("q", q, hw, nl.bfloat16), ("i", idx, kpad, nl.int32),
-                            ("s", idxs, kpad, nl.int32), ("o", None, hw, nl.bfloat16)):
-        t = nl.ndarray((CORES * nl2, unroll * lanes * n), dtype=dt, buffer=nl.shared_hbm,
-                       name="l" + key)
-        tabs[key] = t
-        if src is None:
-            continue
+        # lane-major copies of q / o / idx / idxs: row r of this core's block holds every
+        # lane's row base + r (one q load, one index load, one gather-index load and one
+        # o store a stack and round). The loop runs `unroll` rows an iteration; pad
+        # rows (row count not a multiple) repeat the last row.
+        hw = heads * hd
+        unroll = min(ATTN_UNROLL, nlane)
+        nl2 = cdiv(nlane, unroll)
+        nlp = nl2 * unroll
+        lr0 = pid * nlp
+        tabs = {}
+        for key, src, n, dt in (("q", q, hw, nl.bfloat16), ("i", idx, kpad, nl.int32),
+                                ("s", idxs, kpad, nl.int32), ("o", None, hw, nl.bfloat16)):
+            t = nl.ndarray((CORES * nl2, unroll * lanes * n), dtype=dt, buffer=nl.shared_hbm,
+                           name="l" + key)
+            tabs[key] = t
+            if src is None:
+                continue
+            for g, b in enumerate(bases):
+                nisa.dma_copy(dst=t.ap(pattern=[[lanes * n, nlane], [1, n]], offset=lr0 * lanes * n + g * n),
+                              src=src[b : b + nlane, 0:n])
+                for r in range(nlane, nlp):
+                    nisa.dma_copy(dst=t.ap(pattern=[[lanes * n, 1], [1, n]],
+                                           offset=(lr0 + r) * lanes * n + g * n),
+                                  src=src[b + nlane - 1 : b + nlane, 0:n])
+        for key in ("q", "i", "s"):
+            nisa.core_barrier(data=tabs[key], cores=(0, 1))
+        lmaj = dict(q=tabs["q"], o=tabs["o"], i=tabs["i"], s=tabs["s"], qoff=lr0 * lanes * hw,
+                    ioff=lr0 * lanes * kpad, soff=lr0 * lanes * kpad, qrow=lanes * hw,
+                    irow=lanes * kpad)
+
+        def tok_body(i):
+            attn_tokens_body(i, bases, ast, q, kvtab, idx, idxs, o, heads, hd, kpad, scale, lmaj,
+                             unroll=unroll)
+
+        nl.fori_loop(0, nl2, tok_body)
+        ol = tabs["o"]
+        nisa.core_barrier(data=ol, cores=(0, 1))
         for g, b in enumerate(bases):
-            nisa.dma_copy(dst=t.ap(pattern=[[lanes * n, nlane], [1, n]], offset=lr0 * lanes * n + g * n),
-                          src=src[b : b + nlane, 0:n])
-            for r in range(nlane, nlp):
-                nisa.dma_copy(dst=t.ap(pattern=[[lanes * n, 1], [1, n]],
-                                       offset=(lr0 + r) * lanes * n + g * n),
-                              src=src[b + nlane - 1 : b + nlane, 0:n])
-    for key in ("q", "i", "s"):
-        nisa.core_barrier(data=tabs[key], cores=(0, 1))
-    lmaj = dict(q=tabs["q"], o=tabs["o"], i=tabs["i"], s=tabs["s"], qoff=lr0 * lanes * hw,
-                ioff=lr0 * lanes * kpad, soff=lr0 * lanes * kpad, qrow=lanes * hw,
-                irow=lanes * kpad)
-
-    def tok_body(i):
-        attn_tokens_body(i, bases, ast, q, kvtab, idx, idxs, o, heads, hd, kpad, scale, lmaj,
-                         unroll=unroll)
-
-    nl.fori_loop(0, nl2, tok_body)
-    ol = tabs["o"]
-    nisa.core_barrier(data=ol, cores=(0, 1))
-    for g, b in enumerate(bases):
-        nisa.dma_copy(dst=o[b : b + nlane, 0:hw],
-                      src=ol.ap(pattern=[[lanes * hw, nlane], [1, hw]], offset=lr0 * lanes * hw + g * hw))
+            nisa.dma_copy(dst=o[b : b + nlane, 0:hw],
+                          src=ol.ap(pattern=[[lanes * hw, nlane], [1, hw]], offset=lr0 * lanes * hw + g * hw))
     nisa.core_barrier(data=o, cores=(0, 1))
     if stage == 4:
         return early(o, heads * hd, all_tiles if pid == 0 else [])
