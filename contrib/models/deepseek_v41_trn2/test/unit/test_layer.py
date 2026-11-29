@@ -99,20 +99,29 @@ def main():
     ap.add_argument("--spans", type=int, default=1)
     ap.add_argument("--start", type=int, default=200, help="start_pos of the (first) span")
     ap.add_argument("--stage", type=int, default=9)
+    ap.add_argument("--tp64-shapes", action="store_true",
+                    help="give every rank the slice a TP=64 rank holds (8 heads, 1 o_group, "
+                         "4 index heads) instead of 1/N of the model; the reference is built "
+                         "from the same slices, so the check stays exact")
     args = ap.parse_args()
     ratio, src, idx_src, use_engram, use_tap = layer_kernel.ARCH[args.arch]
 
     cfg = DeepseekV41Config()
     dim, hc, hd = cfg.hidden_size, cfg.hc_mult, cfg.head_dim
-    heads = cfg.num_attention_heads // world if world <= 8 else 8
-    ngroups = max(1, cfg.o_groups // world) if world <= 8 else 1
+    if args.tp64_shapes:
+        # `make_params` takes the index heads from its world argument: 32 // 8 = 4.
+        heads, ngroups, idx_world = 8, 1, 8
+    else:
+        heads = cfg.num_attention_heads // world if world <= 8 else 8
+        ngroups = max(1, cfg.o_groups // world) if world <= 8 else 1
+        idx_world = world
     n_local = 6
     win = cfg.sliding_window
     block_size = 32
     T, B = args.T, args.spans
     L = T // B
     max_pos = max(4096, args.start + 37 * B + L + 64)
-    p = make_params(cfg, rank, world, heads, ngroups, n_local, max_pos)
+    p = make_params(cfg, rank, idx_world, heads, ngroups, n_local, max_pos)
 
     # One shared input stream and cache contents on every rank (seed 0).
     g0 = torch.Generator().manual_seed(0)
