@@ -197,4 +197,4 @@ the 6 rows share nearly all of them. At bs1 it is 6%, and the GEMM weight path l
   evenly.
 - One rank: collectives, rank skew and host time are left out, and they dilute every number above in
   a TP=64 step (the October 25 profile has collectives at 23-27% of a decode step).
-- Not yet measured on a trn2.48xlarge: the accuracy test and `run_bench.py` on these commits.
+- Not yet measured on a trn2.48xlarge: the accuracy test and `run_bench.py` on these commits ([the plan](TRN2_48XLARGE_PLAN.md)).
