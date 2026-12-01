@@ -354,10 +354,16 @@ def index_topk_rows(sc_hbm, clen_hbm, sc16_hbm, topk_hbm, c0, n, read_len, topk,
     `sc_hbm` is token `c0 + r`. Mask `j >= clen[t]` to NEG_BOUND, round to bf16,
     select per token on the GpSimd engine (16-partition snake layout, 8 tokens an
     instruction) and write `topk_hbm[t, 0:topk]` (int32, -1 where the pick lies
-    beyond `clen[t]`). Row tiles and token groups alternate between the cores."""
+    beyond `clen[t]`). Row tiles (a single tile: its two halves) and token groups
+    alternate between the cores."""
     n16 = read_len // 16
     k16 = cdiv(topk, 16)
-    tiles = [(i * PT, min(PT, n - i * PT)) for i in range(cdiv(n, PT)) if i % 2 == pid]
+    if n <= PT:
+        # one row tile (a decode step): its rows split between the cores
+        h = cdiv(n, 2)
+        tiles = [(0, h)] if pid == 0 else ([(h, n - h)] if n > h else [])
+    else:
+        tiles = [(i * PT, min(PT, n - i * PT)) for i in range(cdiv(n, PT)) if i % 2 == pid]
     for r0, nr in tiles:
         s = nl.ndarray((PT, read_len), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(dst=s[0:nr, :], src=sc_hbm[r0 : r0 + nr, 0:read_len])

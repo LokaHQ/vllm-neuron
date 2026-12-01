@@ -496,12 +496,19 @@ def _layer(a, arch, phase):
         sc_dst = nl.ndarray((chunk, read_len), dtype=nl.float32, buffer=nl.shared_hbm, name="sc_dst")
         sc16 = nl.ndarray((chunk, read_len), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="sc16")
         if decode:
-            # every span's tokens in one chunk, each span against its own key table
+            # every span's tokens in one chunk, each span against its own key table: from two
+            # spans on, each core takes whole spans (one key table each, all L rows a call);
+            # a single span splits its rows between the cores
             for b in range(nspans):
+                if nspans >= CORES and b % CORES != pid:
+                    continue
                 kT = build_ktT(ktab[b * read_len : (b + 1) * read_len], read_len, kd)
-                half = cdiv(L, CORES)
-                tok0 = b * L + (0 if pid == 0 else L - half)
-                index_scores_tokens(qi, wi, kT, sc_src, tok0, half, tok0, nh_idx, read_len, kd)
+                if nspans >= CORES:
+                    tok0, ntok = b * L, L
+                else:
+                    ntok = cdiv(L, CORES)
+                    tok0 = b * L + (0 if pid == 0 else L - ntok)
+                index_scores_tokens(qi, wi, kT, sc_src, tok0, ntok, tok0, nh_idx, read_len, kd)
             nisa.core_barrier(data=sc_src, cores=(0, 1))
             ncc.all_reduce(srcs=[sc_src], dsts=[sc_dst], replica_group=rg_attn, op=nl.add)
             index_topk_rows(sc_dst, a["clen"], sc16, topk_out, 0, T, read_len, topk, pid)
