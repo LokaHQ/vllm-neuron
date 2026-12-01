@@ -525,7 +525,13 @@ def _layer(a, arch, phase):
                 index_topk_rows(sc_dst, a["clen"], sc16, topk_out, c0, n, read_len, topk, pid)
         topk_src = topk_out
     if direct:
-        if pid == 0:
+        if nspans >= CORES:
+            # each core builds the slot-table rows of half of the spans
+            hs = cdiv(nspans, CORES)
+            attn_slot_table(idx, T, a["twin"], a["wv"], a["cbase"], topk_src, a["win_slots"],
+                            a["cmp_slots"], nspans, nwin, read_len, win, topk, kpad,
+                            spans=(0, hs) if pid == 0 else (hs, nspans))
+        elif pid == 0:
             attn_slot_table(idx, T, a["twin"], a["wv"], a["cbase"], topk_src, a["win_slots"],
                             a["cmp_slots"], nspans, nwin, read_len, win, topk, kpad)
     else:
