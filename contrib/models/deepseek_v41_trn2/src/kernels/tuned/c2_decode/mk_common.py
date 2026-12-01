@@ -990,8 +990,34 @@ def _row_dge(i):
     return nisa.dge_mode.hwdge if isinstance(i, int) else nisa.dge_mode.unknown
 
 
+def attn_window_rows(window_kv_cache, win_slots, b, nwin, d):
+    """Span `b`'s `nwin` window rows (`PT <= nwin < 2 * PT`), gathered once from the window
+    cache: `wa` rows `0..PT`, `wb` rows `PT..nwin` (`(PT, d)` bf16 SBUF), and their
+    transpose `gtw` `(PT, d // PT, 2 * PT)` (`gtw[k, c, r]` = row `r`'s dim `c * PT + k`).
+    The span's token `t` reads window rows `t .. t + PT` (`attn_token_body`'s `wshare`)."""
+    dchunks = d // PT
+    nb = nwin - PT
+    wa = nl.ndarray((PT, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    wb = nl.ndarray((PT, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for dst, r0, n in ((wa, 0, PT), (wb, PT, nb)):
+        ix = nl.ndarray((PT, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=ix[0:n, :], src=win_slots[b * nwin + r0 : b * nwin + r0 + n, 0:1])
+        nisa.dma_copy(
+            dst=dst[0:n, 0:d],
+            src=window_kv_cache.ap(pattern=[[d, n], [1, d]], offset=0,
+                                   vector_offset=ix[0:n, 0:1], indirect_dim=0),
+        )
+    gtw = nl.ndarray((PT, dchunks, 2 * PT), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for h, (src, n) in enumerate(((wa, PT), (wb, nb))):
+        tps = nl.ndarray((PT, dchunks, PT), dtype=nl.bfloat16, buffer=nl.psum)
+        for c in range(dchunks):
+            nisa.nc_transpose(dst=tps[0:PT, c, 0:n], data=src[0:n, c * PT : (c + 1) * PT])
+        nisa.tensor_copy(dst=gtw[0:PT, 0:dchunks, h * PT : h * PT + n], src=tps[0:PT, 0:dchunks, 0:n])
+    return gtw, wa, wb
+
+
 def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d, kpad, scale,
-                    caches=None, win=0):
+                    caches=None, win=0, wshare=None):
     """Sparse attention for token `tok0 + i` (`i` a loop register): the algorithm of
     `kernels.sparse_attn.gathered_attn_idx`, with the empty-slot bias built here.
 
@@ -1000,6 +1026,9 @@ def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d,
     `caches=(window_kv_cache, compress_kv_cache)`: `idx_hbm` holds cache slots
     (`attn_slot_table`), and a tile below `win` columns gathers from the window cache, the
     rest from the compressed one (`win` a multiple of 128); `kvtab_hbm` is then unused.
+    `wshare=(gtw, wa, wb, t)` (with `caches`, `win == PT`): the window tile is the span's
+    shared rows `t .. t + PT` (`attn_window_rows`) instead of a gather and its transposes --
+    the same rows in the same order (masked columns hold another finite row, weighted 0).
     """
     dchunks = d // PT
     ktiles = kpad // PT
@@ -1037,6 +1066,14 @@ def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d,
     gt = nl.ndarray((PT, dchunks, kpad), dtype=nl.bfloat16, buffer=nl.sbuf)
     gn = nl.ndarray((PT, ktiles, d), dtype=nl.bfloat16, buffer=nl.sbuf)
     for kb in range(ktiles):
+        if wshare is not None and kb == 0:
+            gtw, wa, wb, t = wshare
+            nisa.dma_copy(dst=gn[0 : PT - t, kb, 0:d], src=wa[t:PT, 0:d])
+            if t:
+                nisa.dma_copy(dst=gn[PT - t : PT, kb, 0:d], src=wb[0:t, 0:d])
+            nisa.tensor_copy(dst=gt[0:PT, 0:dchunks, 0:PT], src=gtw[0:PT, 0:dchunks, t : t + PT],
+                             engine=nisa.engine.scalar)
+            continue
         src_hbm = kvtab_hbm
         if caches is not None:
             src_hbm = caches[0] if kb * PT < win else caches[1]

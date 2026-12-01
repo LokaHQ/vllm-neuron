@@ -72,6 +72,7 @@ from .mk_common import (
     attn_index_table,
     attn_slot_table,
     attn_token_body,
+    attn_window_rows,
     cast_rows,
     cdiv,
     engram_gate_tile,
@@ -554,14 +555,21 @@ def _layer(a, arch, phase):
 
     caches = (window_kv_cache, compress_kv_cache) if direct else None
 
-    def tok_body(i):
-        attn_token_body(i, tok0, q, kvtab, idx, o, sink_t, heads, hd, kpad, scale, caches=caches, win=win)
+    def tok_body(i, wshare=None):
+        attn_token_body(i, tok0, q, kvtab, idx, o, sink_t, heads, hd, kpad, scale, caches=caches, win=win,
+                        wshare=wshare)
 
     if decode:
         # at most 64 tokens a core: unrolled, so one token's gathers overlap the
-        # previous token's compute
+        # previous token's compute. Direct, one-tile window: a span's window rows are
+        # gathered and transposed once (`attn_window_rows`), its tokens slice them.
+        share = direct and win == PT and nwin - PT < PT
+        cur = None
         for i in range(ntok):
-            tok_body(i)
+            b, t = divmod(tok0 + i, L)
+            if share and (cur is None or cur[0] != b):
+                cur = (b,) + attn_window_rows(window_kv_cache, a["win_slots"], b, nwin, hd)
+            tok_body(i, (cur[1], cur[2], cur[3], t) if share else None)
     else:
         nl.fori_loop(0, ntok, tok_body)
     nisa.core_barrier(data=o, cores=(0, 1))
