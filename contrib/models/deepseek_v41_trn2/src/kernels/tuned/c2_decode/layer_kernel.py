@@ -58,6 +58,8 @@ intermediate tensor in the first output slot, for staged validation:
   6 stream2 | 7 normed2 | 8 ffn_out (reduced, bf16) | 9 full layer
 """
 
+import os
+
 import nki
 import nki.collectives as ncc
 import nki.isa as nisa
@@ -72,7 +74,9 @@ from .mk_common import (
     attn_index_table,
     attn_slot_table,
     attn_token_body,
+    attn_span_body,
     attn_window_rows,
+    span_membership_bias,
     cast_rows,
     cdiv,
     engram_gate_tile,
@@ -106,6 +110,11 @@ from .mk_compress import (
 )
 
 CORES = 2
+#: `DEEPSEEK_V41_SPAN_ATTN` (default 1): a decode step's span attends with all its tokens at once
+#: (`attn_span_body`) where its whole compressed table is at most `SPAN_READ_MAX` rows (a 1k
+#: context); 0 keeps one token at a time. CLOSE, not IDENTICAL: see `attn_span_body`.
+SPAN_ATTN = os.environ.get("DEEPSEEK_V41_SPAN_ATTN", "1") not in ("", "0")
+SPAN_READ_MAX = 1280
 #: `swiglu_limit`, `routed_scaling_factor`, `num_experts_per_tok`.
 SWIGLU_LIMIT = 10.0
 ROUTE_SCALE = 1.5
@@ -525,7 +534,15 @@ def _layer(a, arch, phase):
                 ncc.all_reduce(srcs=[sc_src], dsts=[sc_dst], replica_group=rg_attn, op=nl.add)
                 index_topk_rows(sc_dst, a["clen"], sc16, topk_out, c0, n, read_len, topk, pid)
         topk_src = topk_out
-    if direct:
+    span_attn = (decode and direct and SPAN_ATTN and win == PT and PT < nwin < 2 * PT and nspans >= CORES
+                 and 0 < topk and topk % 8 == 0 and read_len <= SPAN_READ_MAX and read_len % PT == 0
+                 and L * heads <= PT)
+    if span_attn:
+        # the span attention reads its tokens' top-k as a membership mask, not as slots
+        span_bias = nl.ndarray((T, read_len), dtype=nl.float32, buffer=nl.shared_hbm, name="span_bias")
+        span_membership_bias(span_bias, topk_src, T, read_len, topk, pid, CORES)
+        nisa.core_barrier(data=span_bias, cores=(0, 1))
+    elif direct:
         if nspans >= CORES:
             # each core builds the slot-table rows of half of the spans
             hs = cdiv(nspans, CORES)
@@ -565,7 +582,15 @@ def _layer(a, arch, phase):
         # gathered and transposed once (`attn_window_rows`), its tokens slice them.
         share = direct and win == PT and PT < nwin < 2 * PT   # L > 1: more than one row a span
         cur = None
-        for i in range(ntok):
+        if span_attn:
+            # each core takes whole spans; the `o` barrier below joins their rows
+            for b in range(nspans):
+                if b % CORES != pid:
+                    continue
+                attn_span_body(b, L, q, o, a["attn_sink"], a["wv"], heads, hd, scale,
+                               attn_window_rows(window_kv_cache, a["win_slots"], b, nwin, hd) + (nwin,),
+                               compress_kv_cache, a["cmp_slots"], read_len, span_bias)
+        for i in range(0 if span_attn else ntok):
             b, t = divmod(tok0 + i, L)
             if share and (cur is None or cur[0] != b):
                 cur = (b,) + attn_window_rows(window_kv_cache, a["win_slots"], b, nwin, hd)

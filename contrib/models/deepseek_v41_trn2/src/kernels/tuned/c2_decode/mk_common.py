@@ -1016,6 +1016,142 @@ def attn_window_rows(window_kv_cache, win_slots, b, nwin, d):
     return gtw, wa, wb
 
 
+def span_membership_bias(bias_hbm, topk_hbm, nr, read_len, topk, pid, cores=2):
+    """`bias_hbm[r, j]` (fp32, rows `0..nr`, `nr <= 128`): 0 where column `j` is one of row
+    `r`'s top-k picks (`topk_hbm[r, 0:topk]`, -1 = none), NEG_BOUND elsewhere. Each row is
+    its column numbers with the picks replaced by -1 (`nc_match_replace8`, 8 a pass; the
+    numbers are unique and -1 matches none). The cores take halves of the columns."""
+    w = cdiv(read_len, cores)
+    c0 = pid * w
+    w = min(w, read_len - c0)
+    tki = nl.ndarray((PT, topk), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tki[0:nr, :], src=topk_hbm[0:nr, 0:topk])
+    tkf = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=tkf[0:nr, :], src=tki[0:nr, :])
+    ji = nl.ndarray((PT, w), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=ji[0:nr, :], pattern=[[1, w]], offset=c0, channel_multiplier=0)
+    m = nl.ndarray((PT, w), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=m[0:nr, :], src=ji[0:nr, :])
+    for k in range(topk // 8):
+        nisa.nc_match_replace8(dst=m[0:nr, :], data=m[0:nr, :], vals=tkf[0:nr, 8 * k : 8 * k + 8], imm=-1.0)
+    b = nl.ndarray((PT, w), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=b[0:nr, :], data=m[0:nr, :], op0=nl.greater_equal, operand0=0.0,
+                       op1=nl.multiply, operand1=NEG_BOUND)
+    nisa.dma_copy(dst=bias_hbm[0:nr, c0 : c0 + w], src=b[0:nr, :])
+
+
+def attn_span_body(b, L, q_hbm, o_hbm, sink_hbm, wv_hbm, heads, d, scale, wshare, cmp_cache, cmp_slots,
+                   read_len, bias_hbm):
+    """Sparse attention for span `b`'s `L` tokens at once, `M = L * heads <= 128` query rows
+    `(t, h)` (`p = t * heads + h`, the rows of `q_hbm` / `o_hbm` in memory order):
+
+      * window: the span's `nwin` shared rows (`wshare = (gtw, wa, wb, nwin)`,
+        `attn_window_rows`); row `(t, h)` sees columns `t .. t + 127` (two affine selects)
+        that are past the sequence start (`j + wv[b*L] >= 0`);
+      * compressed: the span's whole `read_len` table, gathered and transposed once; row
+        `(t, h)` sees its token's top-k columns (`bias_hbm`, `span_membership_bias`).
+
+    One QK and one PV pass over all `nwin + read_len` keys for the `M` rows, instead of a
+    gather, transposes, QK and PV a token. The same keys get weight, but the softmax and PV
+    sum over a different set and order of terms than `attn_token_body`: CLOSE, not
+    IDENTICAL."""
+    gtw, wa, wb, nwin = wshare
+    H = heads
+    M = L * H
+    dchunks = d // PT
+    nct = read_len // PT
+    ncol = nwin + read_len
+    # q rows (t, h) -> (PT, dchunks, M)
+    qrow = nl.ndarray((PT, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=qrow[0:M, :], src=q_hbm.ap(pattern=[[d, M], [1, d]], offset=b * L * H * d))
+    qt = nl.ndarray((PT, dchunks, PT), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for c in range(dchunks):
+        qps = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=qps[0:PT, 0:M], data=qrow[0:M, c * PT : (c + 1) * PT])
+        nisa.tensor_copy(dst=qt[0:PT, c, 0:M], src=qps[0:PT, 0:M])
+    # the span's compressed rows, gathered and transposed once
+    cv = nl.ndarray((PT, nct, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    cT = nl.ndarray((PT, dchunks, read_len), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for k in range(nct):
+        ix = nl.ndarray((PT, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=ix, src=cmp_slots[b * read_len + k * PT : b * read_len + (k + 1) * PT, 0:1])
+        nisa.dma_copy(dst=cv[0:PT, k, 0:d],
+                      src=cmp_cache.ap(pattern=[[d, PT], [1, d]], offset=0, vector_offset=ix[0:PT, 0:1],
+                                       indirect_dim=0))
+        tps = nl.ndarray((PT, dchunks, PT), dtype=nl.bfloat16, buffer=nl.psum)
+        for c in range(dchunks):
+            nisa.nc_transpose(dst=tps[0:PT, c, 0:PT], data=cv[0:PT, k, c * PT : (c + 1) * PT])
+        nisa.tensor_copy(dst=cT[0:PT, 0:dchunks, k * PT : (k + 1) * PT], src=tps,
+                         engine=nisa.engine.scalar if k % 2 == 0 else nisa.engine.vector)
+    # scores: window columns, then compressed (scaled; masks added)
+    sc = nl.ndarray((PT, ncol), dtype=nl.float32, buffer=nl.sbuf)
+    accw = nl.ndarray((PT, nwin), dtype=nl.float32, buffer=nl.psum)
+    for c in range(dchunks):
+        nisa.nc_matmul(dst=accw[0:M, 0:nwin], stationary=qt[0:PT, c, 0:M], moving=gtw[0:PT, c, 0:nwin],
+                       accumulate=(c > 0))
+    nisa.tensor_scalar(dst=sc[0:M, 0:nwin], data=accw[0:M, 0:nwin], op0=nl.multiply, operand0=scale)
+    # window: past the sequence start (j + wv0 >= 0) ...
+    w0 = nl.ndarray((PT, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w0[0:M, :], src=wv_hbm.ap(pattern=[[0, M], [1, 1]], offset=b * L))
+    w0f = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=w0f[0:M, :], src=w0[0:M, :])
+    ji = nl.ndarray((PT, nwin), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=ji[0:M, :], pattern=[[1, nwin]], offset=0, channel_multiplier=0)
+    jf = nl.ndarray((PT, nwin), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=jf[0:M, :], src=ji[0:M, :])
+    vb = nl.ndarray((PT, nwin), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=vb[0:M, :], data=jf[0:M, :], op0=nl.add, operand0=w0f[0:M, 0:1],
+                       op1=nl.less, operand1=0.0)
+    nisa.tensor_scalar(dst=vb[0:M, :], data=vb[0:M, :], op0=nl.multiply, operand0=NEG_BOUND)
+    nisa.tensor_tensor(dst=sc[0:M, 0:nwin], data1=sc[0:M, 0:nwin], data2=vb[0:M, :], op=nl.add)
+    # ... and inside the row's own band: t <= j (H - p + H*j > 0), j <= t + 127 (p - H*j + 127*H >= 0)
+    nisa.affine_select(dst=sc[0:M, 0:nwin], pattern=[[H, nwin]], channel_multiplier=-1, offset=H,
+                       on_true_tile=sc[0:M, 0:nwin], on_false_value=NEG_BOUND, cmp_op=nl.greater)
+    nisa.affine_select(dst=sc[0:M, 0:nwin], pattern=[[-H, nwin]], channel_multiplier=1, offset=(PT - 1) * H,
+                       on_true_tile=sc[0:M, 0:nwin], on_false_value=NEG_BOUND, cmp_op=nl.greater_equal)
+    # compressed: membership bias, the token's row repeated over its heads
+    cb = nl.ndarray((PT, read_len), dtype=nl.float32, buffer=nl.sbuf)
+    # one DMA a token: a (token, head) partition pattern does not lower
+    for t in range(L):
+        nisa.dma_copy(dst=cb[t * H : (t + 1) * H, :],
+                      src=bias_hbm.ap(pattern=[[0, H], [1, read_len]], offset=(b * L + t) * read_len))
+    for n0 in range(0, read_len, PSUM_FP32):
+        w = min(PSUM_FP32, read_len - n0)
+        accc = nl.ndarray((PT, PSUM_FP32), dtype=nl.float32, buffer=nl.psum)
+        for c in range(dchunks):
+            nisa.nc_matmul(dst=accc[0:M, 0:w], stationary=qt[0:PT, c, 0:M], moving=cT[0:PT, c, n0 : n0 + w],
+                           accumulate=(c > 0))
+        nisa.scalar_tensor_tensor(dst=sc[0:M, nwin + n0 : nwin + n0 + w], data=accc[0:M, 0:w], op0=nl.multiply,
+                                  operand0=scale, op1=nl.add, operand1=cb[0:M, n0 : n0 + w])
+    # softmax with the sink
+    neg_max = nl.negative(nl.max(sc[0:M, 0:ncol], axis=1, keepdims=True))
+    p32 = nl.ndarray((PT, ncol), dtype=nl.float32, buffer=nl.sbuf)
+    den = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=p32[0:M, :], op=nl.exp, data=sc[0:M, 0:ncol], bias=neg_max, scale=1.0,
+                    reduce_op=nl.add, reduce_res=den[0:M, :])
+    sk_in = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    for t in range(L):
+        nisa.dma_copy(dst=sk_in[t * H : (t + 1) * H, :], src=sink_hbm.ap(pattern=[[1, H], [1, 1]], offset=0))
+    sk = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=sk[0:M, :], op=nl.exp, data=sk_in[0:M, :], bias=neg_max)
+    rcp = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=rcp[0:M, :], data=nl.add(den[0:M, :], sk[0:M, :]))
+    p16 = nl.ndarray((PT, ncol), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=p16[0:M, :], src=p32[0:M, :])
+    # PV over the window rows (wa, wb) and the compressed tiles
+    keys = [(0, PT, wa), (PT, nwin - PT, wb)] + [(nwin + k * PT, PT, cv[0:PT, k, 0:d]) for k in range(nct)]
+    acc_o = nl.ndarray((PT, d), dtype=nl.float32, buffer=nl.psum)
+    for u, (col0, n, vt) in enumerate(keys):
+        ptp = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=ptp[0:n, 0:M], data=p16[0:M, col0 : col0 + n])
+        pts = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=pts[0:n, 0:M], src=ptp[0:n, 0:M])
+        nisa.nc_matmul(dst=acc_o[0:M, 0:d], stationary=pts[0:n, 0:M], moving=vt[0:n, 0:d], accumulate=(u > 0))
+    o16 = nl.ndarray((PT, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=o16[0:M, :], data=acc_o[0:M, 0:d], op0=nl.multiply, operand0=rcp[0:M, 0:1])
+    nisa.dma_copy(dst=o_hbm.ap(pattern=[[d, M], [1, d]], offset=b * L * H * d), src=o16[0:M, :])
+
+
 def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d, kpad, scale,
                     caches=None, win=0, wshare=None):
     """Sparse attention for token `tok0 + i` (`i` a loop register): the algorithm of
