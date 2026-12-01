@@ -580,7 +580,9 @@ def _layer(a, arch, phase):
         # at most 64 tokens a core: unrolled, so one token's gathers overlap the
         # previous token's compute. Direct, one-tile window: a span's window rows are
         # gathered and transposed once (`attn_window_rows`), its tokens slice them.
-        share = direct and win == PT and PT < nwin < 2 * PT   # L > 1: more than one row a span
+        # L > 1 (more than one row a span) and from two spans on: with one span the cores split
+        # its rows, and each building the shared rows for half of them costs more than it saves
+        share = direct and win == PT and PT < nwin < 2 * PT and nspans >= CORES
         cur = None
         if span_attn:
             # each core takes whole spans; the `o` barrier below joins their rows
