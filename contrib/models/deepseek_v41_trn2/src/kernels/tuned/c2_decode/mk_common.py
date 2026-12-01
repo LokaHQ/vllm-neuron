@@ -881,6 +881,87 @@ def attn_index_table(idx_hbm, tiles, twin, wv, win, cbase, topk_hbm, topk, kpad)
         nisa.dma_copy(dst=idx_hbm[r0 : r0 + nr, 0:kpad], src=irow[0:nr, :])
 
 
+def attn_slot_table(sid_hbm, nr, twin, wv, cbase, topk_hbm, win_slots, cmp_slots, nspans, nwin,
+                    read_len, win, topk, kpad, spans=None):
+    """`attn_index_table` for a decode tile (rows `0..nr`, `nr <= 128`, span `b` the
+    rows `[b*L, (b+1)*L)`), with each entry the **cache slot** instead of the table
+    row (-1 = empty): window columns `win_slots[b*nwin + twin - cbase + nwin + j]`
+    (`cbase - nwin` is the span's first table row), compressed ones
+    `cmp_slots[b*read_len + topk[r, j]]` -- what the table row held. Each row's
+    span slots are broadcast to its partition and picked by `nc_n_gather`.
+    `spans=(b0, b1)` builds only those spans' rows (the two cores split a step's spans).
+    (`tuned/c1_decode`'s, without its batched-gather order.)
+    """
+    L = nr // nspans
+    b0, b1 = spans if spans is not None else (0, nspans)
+    r0, m = b0 * L, (b1 - b0) * L
+    wsl = nl.ndarray((PT, nwin), dtype=nl.int32, buffer=nl.sbuf)
+    csl = nl.ndarray((PT, read_len), dtype=nl.int32, buffer=nl.sbuf)
+    # one partition-broadcast DMA per span and table (not one per row)
+    for b in range(b0, b1):
+        r = (b - b0) * L
+        nisa.dma_copy(dst=wsl[r : r + L, 0:nwin],
+                      src=win_slots.ap(pattern=[[0, L], [1, nwin]], offset=b * nwin))
+        nisa.dma_copy(dst=csl[r : r + L, 0:read_len],
+                      src=cmp_slots.ap(pattern=[[0, L], [1, read_len]], offset=b * read_len))
+    row = nl.ndarray((PT, kpad), dtype=nl.float32, buffer=nl.sbuf)
+    # window: local index twin - cbase + nwin + j, valid where j + wv >= 0
+    j = nl.ndarray((PT, win), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=j[0:m, :], pattern=[[1, win]], offset=0, channel_multiplier=0)
+    jf = nl.ndarray((PT, win), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=jf[0:m, :], src=j[0:m, :])
+    tw = _load_col_f32(twin, r0, m)
+    wvc = _load_col_f32(wv, r0, m)
+    cb = _load_col_f32(cbase, r0, m)
+    loc0 = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=loc0[0:m, :], data1=tw[0:m, :], data2=cb[0:m, :], op=nl.subtract)
+    nisa.tensor_scalar(dst=loc0[0:m, :], data=loc0[0:m, :], op0=nl.add, operand0=float(nwin))
+    valid = nl.ndarray((PT, win), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=valid[0:m, :], data=jf[0:m, :], op0=nl.add, operand0=wvc[0:m, 0:1],
+                       op1=nl.greater_equal, operand1=0.0)
+    wl = nl.ndarray((PT, win), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=wl[0:m, :], data=jf[0:m, :], op0=nl.add, operand0=loc0[0:m, 0:1],
+                       op1=nl.maximum, operand1=0.0)
+    nisa.tensor_scalar(dst=wl[0:m, :], data=wl[0:m, :], op0=nl.minimum, operand0=float(nwin - 1))
+    wli = nl.ndarray((PT, win), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=wli[0:m, :], src=wl[0:m, :])
+    ws = nl.ndarray((PT, win), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.nc_n_gather(dst=ws[0:m, :], data=wsl[0:m, :], indices=wli[0:m, :])
+    wsf = nl.ndarray((PT, win), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=wsf[0:m, :], src=ws[0:m, :])
+    # slot * valid + (valid - 1)
+    nisa.tensor_tensor(dst=wsf[0:m, :], data1=wsf[0:m, :], data2=valid[0:m, :], op=nl.multiply)
+    vm1 = nl.ndarray((PT, win), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=vm1[0:m, :], data=valid[0:m, :], op0=nl.add, operand0=-1.0)
+    nisa.tensor_tensor(dst=row[0:m, 0:win], data1=wsf[0:m, :], data2=vm1[0:m, :], op=nl.add)
+    if topk:
+        tki = nl.ndarray((PT, topk), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=tki[0:m, :], src=topk_hbm[r0 : r0 + m, 0:topk])
+        tk = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=tk[0:m, :], src=tki[0:m, :])
+        tv = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=tv[0:m, :], data=tk[0:m, :], op0=nl.greater_equal, operand0=0.0)
+        tl = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=tl[0:m, :], data=tk[0:m, :], op0=nl.maximum, operand0=0.0,
+                           op1=nl.minimum, operand1=float(read_len - 1))
+        tli = nl.ndarray((PT, topk), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=tli[0:m, :], src=tl[0:m, :])
+        cs = nl.ndarray((PT, topk), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.nc_n_gather(dst=cs[0:m, :], data=csl[0:m, :], indices=tli[0:m, :])
+        csf = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=csf[0:m, :], src=cs[0:m, :])
+        nisa.tensor_tensor(dst=csf[0:m, :], data1=csf[0:m, :], data2=tv[0:m, :], op=nl.multiply)
+        tm1 = nl.ndarray((PT, topk), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=tm1[0:m, :], data=tv[0:m, :], op0=nl.add, operand0=-1.0)
+        nisa.tensor_tensor(dst=row[0:m, win : win + topk], data1=csf[0:m, :], data2=tm1[0:m, :],
+                           op=nl.add)
+    if kpad > win + topk:
+        nisa.memset(row[0:m, win + topk : kpad], -1.0)
+    irow = nl.ndarray((PT, kpad), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=irow[0:m, :], src=row[0:m, :])
+    nisa.dma_copy(dst=sid_hbm[r0 : r0 + m, 0:kpad], src=irow[0:m, :])
+
+
 def _ktile(k):
     """The widest score tile (`<= PSUM_FP32`, a multiple of 64) that divides `k`."""
     if k <= PSUM_FP32:
@@ -909,12 +990,16 @@ def _row_dge(i):
     return nisa.dge_mode.hwdge if isinstance(i, int) else nisa.dge_mode.unknown
 
 
-def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d, kpad, scale):
+def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d, kpad, scale,
+                    caches=None, win=0):
     """Sparse attention for token `tok0 + i` (`i` a loop register): the algorithm of
     `kernels.sparse_attn.gathered_attn_idx`, with the empty-slot bias built here.
 
     `q_hbm`/`o_hbm` are `[Tp, heads*d]` bf16, `kvtab_hbm` the `[rows, d]` bf16 slot
     table, `idx_hbm` `[Tp, kpad]` int32 (-1 = empty), `sink_t` `(heads, 1)` fp32 SBUF.
+    `caches=(window_kv_cache, compress_kv_cache)`: `idx_hbm` holds cache slots
+    (`attn_slot_table`), and a tile below `win` columns gathers from the window cache, the
+    rest from the compressed one (`win` a multiple of 128); `kvtab_hbm` is then unused.
     """
     dchunks = d // PT
     ktiles = kpad // PT
@@ -952,10 +1037,13 @@ def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d,
     gt = nl.ndarray((PT, dchunks, kpad), dtype=nl.bfloat16, buffer=nl.sbuf)
     gn = nl.ndarray((PT, ktiles, d), dtype=nl.bfloat16, buffer=nl.sbuf)
     for kb in range(ktiles):
+        src_hbm = kvtab_hbm
+        if caches is not None:
+            src_hbm = caches[0] if kb * PT < win else caches[1]
         nisa.dma_copy(
             dst=gn[0:PT, kb, 0:d],
-            src=kvtab_hbm.ap(pattern=[[d, PT], [1, d]], offset=0,
-                             vector_offset=gidx[0:PT, kb : kb + 1], indirect_dim=0),
+            src=src_hbm.ap(pattern=[[d, PT], [1, d]], offset=0,
+                           vector_offset=gidx[0:PT, kb : kb + 1], indirect_dim=0),
         )
         tps = nl.ndarray((PT, dchunks, PT), dtype=nl.bfloat16, buffer=nl.psum)
         for c in range(dchunks):

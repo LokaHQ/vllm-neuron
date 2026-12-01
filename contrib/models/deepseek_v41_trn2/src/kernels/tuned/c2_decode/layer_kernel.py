@@ -70,6 +70,7 @@ from .mk_common import (
     KTILE,
     PT,
     attn_index_table,
+    attn_slot_table,
     attn_token_body,
     cast_rows,
     cdiv,
@@ -293,7 +294,10 @@ def _layer(a, arch, phase):
     q = nl.ndarray((Tp, heads * hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="q")
     kvr = nl.ndarray((Tp, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="kvr")
     kv = nl.ndarray((Tp, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="kv")
-    kvtab = nl.ndarray((ntab_p, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="kvtab")
+    # decode, compressed archetypes: no materialized KV table -- the index table holds cache
+    # slots (`attn_slot_table`) and the attention gathers from the caches directly
+    direct = decode and bool(ratio) and win % PT == 0
+    kvtab = nl.ndarray((PT if direct else ntab_p, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="kvtab")
     idx = nl.ndarray((Tp, kpad), dtype=nl.int32, buffer=nl.shared_hbm, name="idx")
     o = nl.ndarray((Tp, heads * hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="o")
     oq = nl.ndarray((Tp, heads * hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="oq")
@@ -475,9 +479,10 @@ def _layer(a, arch, phase):
     if idx_src:
         ktab = nl.ndarray((nspans * read_len, kd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ktab")
     for b in range(nspans):
-        gather_rows(window_kv_cache, a["win_slots"][b * nwin : (b + 1) * nwin],
-                    kvtab[b * nspan_rows : b * nspan_rows + nwin], tiles_of(nwin, pid), hd)
-        if ratio:
+        if not direct:
+            gather_rows(window_kv_cache, a["win_slots"][b * nwin : (b + 1) * nwin],
+                        kvtab[b * nspan_rows : b * nspan_rows + nwin], tiles_of(nwin, pid), hd)
+        if ratio and not direct:
             gather_rows(compress_kv_cache, a["cmp_slots"][b * read_len : (b + 1) * read_len],
                         kvtab[b * nspan_rows + nwin : (b + 1) * nspan_rows], tiles_of(read_len, pid), hd)
         if idx_src:
@@ -491,12 +496,19 @@ def _layer(a, arch, phase):
         sc_dst = nl.ndarray((chunk, read_len), dtype=nl.float32, buffer=nl.shared_hbm, name="sc_dst")
         sc16 = nl.ndarray((chunk, read_len), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="sc16")
         if decode:
-            # every span's tokens in one chunk, each span against its own key table
+            # every span's tokens in one chunk, each span against its own key table: from two
+            # spans on, each core takes whole spans (one key table each, all L rows a call);
+            # a single span splits its rows between the cores
             for b in range(nspans):
+                if nspans >= CORES and b % CORES != pid:
+                    continue
                 kT = build_ktT(ktab[b * read_len : (b + 1) * read_len], read_len, kd)
-                half = cdiv(L, CORES)
-                tok0 = b * L + (0 if pid == 0 else L - half)
-                index_scores_tokens(qi, wi, kT, sc_src, tok0, half, tok0, nh_idx, read_len, kd)
+                if nspans >= CORES:
+                    tok0, ntok = b * L, L
+                else:
+                    ntok = cdiv(L, CORES)
+                    tok0 = b * L + (0 if pid == 0 else L - ntok)
+                index_scores_tokens(qi, wi, kT, sc_src, tok0, ntok, tok0, nh_idx, read_len, kd)
             nisa.core_barrier(data=sc_src, cores=(0, 1))
             ncc.all_reduce(srcs=[sc_src], dsts=[sc_dst], replica_group=rg_attn, op=nl.add)
             index_topk_rows(sc_dst, a["clen"], sc16, topk_out, 0, T, read_len, topk, pid)
@@ -512,12 +524,24 @@ def _layer(a, arch, phase):
                 ncc.all_reduce(srcs=[sc_src], dsts=[sc_dst], replica_group=rg_attn, op=nl.add)
                 index_topk_rows(sc_dst, a["clen"], sc16, topk_out, c0, n, read_len, topk, pid)
         topk_src = topk_out
-    attn_index_table(idx, mine, a["twin"], a["wv"], win, a.get("cbase"), topk_src, topk, kpad)
+    if direct:
+        if nspans >= CORES:
+            # each core builds the slot-table rows of half of the spans
+            hs = cdiv(nspans, CORES)
+            attn_slot_table(idx, T, a["twin"], a["wv"], a["cbase"], topk_src, a["win_slots"],
+                            a["cmp_slots"], nspans, nwin, read_len, win, topk, kpad,
+                            spans=(0, hs) if pid == 0 else (hs, nspans))
+        elif pid == 0:
+            attn_slot_table(idx, T, a["twin"], a["wv"], a["cbase"], topk_src, a["win_slots"],
+                            a["cmp_slots"], nspans, nwin, read_len, win, topk, kpad)
+    else:
+        attn_index_table(idx, mine, a["twin"], a["wv"], win, a.get("cbase"), topk_src, topk, kpad)
     if pid == 0 and not decode:
         _zero_pad(idx, T, Tp, kpad, dtype=nl.int32)
-    if pid == 1 and ntab < ntab_p:
-        _zero_pad(kvtab, ntab, ntab_p, hd)
-    nisa.core_barrier(data=kvtab, cores=(0, 1))
+    if not direct:
+        if pid == 1 and ntab < ntab_p:
+            _zero_pad(kvtab, ntab, ntab_p, hd)
+        nisa.core_barrier(data=kvtab, cores=(0, 1))
     nisa.core_barrier(data=idx, cores=(0, 1))
 
     # ------------------------------------------------------------------ 4. sparse attention
@@ -528,8 +552,10 @@ def _layer(a, arch, phase):
     ntok = cdiv(T, CORES)
     tok0 = 0 if pid == 0 else T - ntok
 
+    caches = (window_kv_cache, compress_kv_cache) if direct else None
+
     def tok_body(i):
-        attn_token_body(i, tok0, q, kvtab, idx, o, sink_t, heads, hd, kpad, scale)
+        attn_token_body(i, tok0, q, kvtab, idx, o, sink_t, heads, hd, kpad, scale, caches=caches, win=win)
 
     if decode:
         # at most 64 tokens a core: unrolled, so one token's gathers overlap the

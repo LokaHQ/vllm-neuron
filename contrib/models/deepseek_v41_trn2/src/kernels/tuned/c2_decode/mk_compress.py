@@ -292,41 +292,61 @@ def build_ktT(ktab_hbm, read_len, kd):
 
 
 def index_scores_tokens(qi_hbm, wi_hbm, kT, sc_hbm, tok0, ntok, out0, nh, read_len, kd=128):
-    """Index scores for `ntok` tokens from row `tok0` (a dynamic loop):
+    """Index scores for `ntok` tokens from row `tok0`:
     `sc[out0 + i, j] = sum_h relu(q[tok0 + i, h] . k[j]) * w[tok0 + i, h]`, fp32.
     `kT` is the span's resident transposed key table (`build_ktT`); `qi_hbm[Tp, nh*kd]`
     the fp4-rounded, roped queries; `wi_hbm[Tp, nh]` the per-head weights (already
     scaled). Writing at `out0` lets a caller score a chunk of a long prefill into a
-    chunk-sized buffer."""
+    chunk-sized buffer.
+
+    `128 // nh` tokens at a time: their (token, head) query rows, token-major, are the
+    stationary of one QK matmul a key block (all 128 PE columns rather than `nh`), and
+    the head sum is a second matmul whose stationary is the tokens' head weights on a
+    block diagonal (`sel`). Each score is the same products summed in the same order
+    as one token at a time -- the other tokens' rows add exact zeros -- and the group's
+    rows go to `sc_hbm` in one store."""
+    assert PT % nh == 0 and kd == PT
     nt = 512 if read_len % 512 == 0 else PT
     nb = read_len // nt
-    hp = -(-nh // 16) * 16
+    G = PT // nh
+    # sel[p, t] = (p // nh == t): row p of a group is token p // nh's head p % nh
+    v = nl.ndarray((PT, G), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=v, pattern=[[nh, G]], offset=0, channel_multiplier=-1)
+    vf = nl.ndarray((PT, G), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=vf, src=v)
+    lo = nl.ndarray((PT, G), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=lo, data=vf, op0=nl.greater, operand0=float(-nh))
+    hi = nl.ndarray((PT, G), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=hi, data=vf, op0=nl.less, operand0=1.0)
+    sel = nl.ndarray((PT, G), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=sel, data1=lo, data2=hi, op=nl.multiply)
 
-    def body(i):
-        qrow = nl.ndarray((hp, kd), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=qrow[0:nh, :],
-                      src=qi_hbm.ap(pattern=[[kd, nh], [1, kd]], offset=tok0 * nh * kd,
-                                    scalar_offset=i, indirect_dim=0))
-        qps = nl.ndarray((PT, hp), dtype=nl.bfloat16, buffer=nl.psum)
-        nisa.nc_transpose(dst=qps[0:PT, 0:nh], data=qrow[0:nh, 0:kd])
-        qt = nl.ndarray((PT, hp), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=qt[0:PT, 0:nh], src=qps[0:PT, 0:nh])
-        wt = nl.ndarray((hp, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=wt[0:nh, :],
-                      src=wi_hbm.ap(pattern=[[1, nh], [1, 1]], offset=tok0 * nh, scalar_offset=i, indirect_dim=0))
-        row = nl.ndarray((1, read_len), dtype=nl.float32, buffer=nl.sbuf)
+    for g0 in range(0, ntok, G):
+        gc = min(G, ntok - g0)
+        m = gc * nh
+        qrow = nl.ndarray((PT, kd), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=qrow[0:m, :], src=qi_hbm.ap(pattern=[[kd, m], [1, kd]], offset=(tok0 + g0) * nh * kd))
+        qps = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=qps[0:PT, 0:m], data=qrow[0:m, 0:kd])
+        qt = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=qt[0:PT, 0:m], src=qps[0:PT, 0:m])
+        wcol = nl.ndarray((PT, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=wcol[0:m, :], src=wi_hbm.ap(pattern=[[1, m], [1, 1]], offset=(tok0 + g0) * nh))
+        # wbd[p, t] = w[token t, head p % nh] on the block diagonal, +0 elsewhere (the
+        # +0.0 turns a -0 from a negative weight times 0 into +0)
+        wbd = nl.ndarray((PT, G), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=wbd[0:m, 0:gc], data=sel[0:m, 0:gc], op0=nl.multiply, operand0=wcol[0:m, 0:1],
+                           op1=nl.add, operand1=0.0)
+        rows = nl.ndarray((G, read_len), dtype=nl.float32, buffer=nl.sbuf)
         for b in range(nb):
-            acc = nl.ndarray((hp, nt), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_matmul(dst=acc[0:nh, :], stationary=qt[0:PT, 0:nh], moving=kT[0:PT, b * nt : (b + 1) * nt])
-            rect = nl.ndarray((hp, nt), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=rect[0:nh, :], data=acc[0:nh, :], op0=nl.maximum, operand0=0.0)
-            wsum = nl.ndarray((1, nt), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_matmul(dst=wsum, stationary=wt[0:nh, 0:1], moving=rect[0:nh, 0:nt])
-            nisa.tensor_copy(dst=row[0:1, b * nt : (b + 1) * nt], src=wsum)
-        nisa.dma_copy(dst=sc_hbm.ap(pattern=[[read_len, 1], [1, read_len]], offset=out0 * read_len,
-                                    scalar_offset=i, indirect_dim=0), src=row)
-
-    nl.fori_loop(0, ntok, body)
+            acc = nl.ndarray((PT, nt), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=acc[0:m, :], stationary=qt[0:PT, 0:m], moving=kT[0:PT, b * nt : (b + 1) * nt])
+            rect = nl.ndarray((PT, nt), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=rect[0:m, :], data=acc[0:m, :], op0=nl.maximum, operand0=0.0)
+            wsum = nl.ndarray((G, nt), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=wsum[0:gc, :], stationary=wbd[0:m, 0:gc], moving=rect[0:m, 0:nt])
+            nisa.tensor_copy(dst=rows[0:gc, b * nt : (b + 1) * nt], src=wsum[0:gc, :])
+        nisa.dma_copy(dst=sc_hbm[out0 + g0 : out0 + g0 + gc, 0:read_len], src=rows[0:gc, :])
 
 
 def index_topk_rows(sc_hbm, clen_hbm, sc16_hbm, topk_hbm, c0, n, read_len, topk, pid):
@@ -334,10 +354,16 @@ def index_topk_rows(sc_hbm, clen_hbm, sc16_hbm, topk_hbm, c0, n, read_len, topk,
     `sc_hbm` is token `c0 + r`. Mask `j >= clen[t]` to NEG_BOUND, round to bf16,
     select per token on the GpSimd engine (16-partition snake layout, 8 tokens an
     instruction) and write `topk_hbm[t, 0:topk]` (int32, -1 where the pick lies
-    beyond `clen[t]`). Row tiles and token groups alternate between the cores."""
+    beyond `clen[t]`). Row tiles (a single tile: its two halves) and token groups
+    alternate between the cores."""
     n16 = read_len // 16
     k16 = cdiv(topk, 16)
-    tiles = [(i * PT, min(PT, n - i * PT)) for i in range(cdiv(n, PT)) if i % 2 == pid]
+    if n <= PT:
+        # one row tile (a decode step): its rows split between the cores
+        h = cdiv(n, 2)
+        tiles = [(0, h)] if pid == 0 else ([(h, n - h)] if n > h else [])
+    else:
+        tiles = [(i * PT, min(PT, n - i * PT)) for i in range(cdiv(n, PT)) if i % 2 == pid]
     for r0, nr in tiles:
         s = nl.ndarray((PT, read_len), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(dst=s[0:nr, :], src=sc_hbm[r0 : r0 + nr, 0:read_len])
@@ -367,9 +393,18 @@ def index_topk_rows(sc_hbm, clen_hbm, sc16_hbm, topk_hbm, c0, n, read_len, topk,
         snake = nl.ndarray((PT, n16), dtype=nl.bfloat16, buffer=nl.sbuf)
         if rows < 8:
             nisa.memset(snake, NEG_BOUND)
-        for q in range(rows):
-            nisa.dma_copy(dst=snake[16 * q : 16 * q + 16, 0:n16],
-                          src=sc16_hbm.ap(pattern=[[1, 16], [16, n16]], offset=(g * 8 + q) * read_len))
+        # snake[16 q + p, c] = sc16[g*8 + q, 16 c + p]: the rows' 16-element runs land one
+        # a partition (x[cl, q, p], 32-byte DMA elements, not one 2-byte element each),
+        # and one PE transpose a 128-column block puts (q, p) on the partitions
+        for cb in range(0, n16, PT):
+            w = min(PT, n16 - cb)
+            x = nl.ndarray((PT, 8, 16), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.dma_copy(dst=x[0:w, 0:rows, :],
+                          src=sc16_hbm.ap(pattern=[[16, w], [read_len, rows], [1, 16]],
+                                          offset=g * 8 * read_len + 16 * cb))
+            tp = nl.ndarray((PT, PT), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp[0 : 16 * rows, 0:w], data=x.reshape((PT, PT))[0:w, 0 : 16 * rows])
+            nisa.tensor_copy(dst=snake[0 : 16 * rows, cb : cb + w], src=tp[0 : 16 * rows, 0:w])
         vals = nl.ndarray((PT, topk), dtype=nl.bfloat16, buffer=nl.sbuf)
         idx = nl.ndarray((PT, topk), dtype=nl.uint32, buffer=nl.sbuf)
         nisa.topk(val_dst=vals, idx_dst=idx, src=snake, n=read_len, sorted=False)
