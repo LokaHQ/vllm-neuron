@@ -541,6 +541,7 @@ def prepare(model) -> None:
     _free_staging_slots(model)
     # before the TP8 build sizes itself against the free HBM
     _build_shared_split(model)
+    _build_engram_split(model)
     from . import mk_tp8
 
     mk_tp8.build(model, stacked_experts)
@@ -613,6 +614,44 @@ def _build_shared_split(model) -> None:
     logger.info("deepseek_v41: decode shared expert split over the attention group on %d "
                 "layers (member %d of %d, %d of %d intermediate columns, %.1f s) for rank %d",
                 built, j, len(members), SS.SLICED_COLS, inter, time.perf_counter() - t0, rank)
+
+
+#: `DEEPSEEK_V41_ENGRAM_TP` (default 0 while validating; set 1 to shard `e_wkv` `[6144, 25600]`
+#: ~314 MB/layer across the 8-rank attention group -> 39.3 MB/rank + all_gather over `rg_attn`).
+ENGRAM_TP = os.environ.get("DEEPSEEK_V41_ENGRAM_TP", "0") not in ("", "0")
+
+
+def _build_engram_split(model) -> None:
+    """Shard each engram layer's `e_wkv` `[6144, 25600]` bf16 across the attention group
+    (`DEEPSEEK_V41_ENGRAM_TP=1`, ported from Trn3 `engram_tp_map`): each rank keeps
+    `25600 / attn_world` (3200) columns and all-gathers over `rg_attn`."""
+    if not ENGRAM_TP or model.world_size == 1:
+        return
+    rank = int(model.rank)
+    groups = mk_host.replica_groups(model.world_size, model.attn_world_size)
+    members = next(g for g in groups if rank in g)
+    aw = len(members)
+    if aw <= 1:
+        return
+    j = members.index(rank)
+    built = 0
+    for block in model.layers:
+        if block.engram is None:
+            continue
+        n = _block_weights(model, block)
+        w = n["e_wkv"]
+        e_full = w.shape[1]
+        if e_full % aw != 0 or (e_full // aw) % 128 != 0:
+            return
+        c = e_full // aw
+        h = _host(w)
+        n["e_wkv"] = _dev(h[:, j * c : (j + 1) * c].contiguous(), w.device)
+        block.engram.wkv._kb16 = None
+        del w
+        built += 1
+    if built:
+        logger.info("deepseek_v41: engram e_wkv sharded across %d attention-group ranks on %d "
+                    "layers (member %d, %d columns)", aw, built, j, c)
 
 
 def _free_staging_slots(model) -> None:

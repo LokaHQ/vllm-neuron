@@ -333,18 +333,54 @@ def _layer(a, arch, phase):
         ehd = etable.shape[1]
         e_in = ncol * ehd
         e_out = e_wkv.shape[1]
+        e_full = (hc + 1) * dim
+        attn_w = len(a["groups_attn"][0])
+        e_tp = e_out < e_full
+        assert not e_tp or attn_w == 1 or e_out * attn_w == e_full, (e_out, attn_w, e_full)
         stream0 = nl.ndarray((T, width), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="stream0")
         emb = nl.ndarray((Tp, e_in), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="emb")
         emb_sum = nl.ndarray((Tp, e_in), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="emb_sum")
-        ekv = nl.ndarray((Tp, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv")
         engram_gather(hash_ids, etable, a["erow_start"], emb, mine, ncol, ehd, etable.shape[0])
         if pid == 0:
             _zero_pad(emb, T, Tp, e_in)
         nisa.core_barrier(data=emb, cores=(0, 1))
         # Exactly one rank holds each row, so the bf16 sum is exact.
         ncc.all_reduce(srcs=[emb], dsts=[emb_sum], replica_group=rg_world, op=nl.add)
-        proj(emb_sum, Tp, e_in, e_wkv, ekv, e_out)
-        nisa.core_barrier(data=ekv, cores=(0, 1))
+        if e_tp:
+            ekv_loc = nl.ndarray((Tp, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv_loc")
+            ekv = nl.ndarray((Tp, e_full), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv")
+            proj(emb_sum, Tp, e_in, e_wkv, ekv_loc, e_out)
+            nisa.core_barrier(data=ekv_loc, cores=(0, 1))
+            if attn_w > 1:
+                ekv_ag = nl.ndarray((attn_w * Tp, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm,
+                                    name="ekv_ag")
+                ncc.all_gather(srcs=[ekv_loc], dsts=[ekv_ag], replica_group=rg_attn,
+                               collective_dim=0)
+                for r0, nr in mine:
+                    for rk in range(attn_w):
+                        for c0 in range(0, e_out, 1024):
+                            cw = min(1024, e_out - c0)
+                            buf = nl.ndarray((PT, cw), dtype=nl.bfloat16, buffer=nl.sbuf)
+                            nisa.dma_copy(dst=buf[0:nr, :],
+                                          src=ekv_ag[rk * Tp + r0 : rk * Tp + r0 + nr, c0 : c0 + cw])
+                            nisa.dma_copy(dst=ekv[r0 : r0 + nr, rk * e_out + c0 : rk * e_out + c0 + cw],
+                                          src=buf[0:nr, :])
+            else:
+                nrep = e_full // e_out
+                for r0, nr in mine:
+                    for rk in range(nrep):
+                        for c0 in range(0, e_out, 1024):
+                            cw = min(1024, e_out - c0)
+                            buf = nl.ndarray((PT, cw), dtype=nl.bfloat16, buffer=nl.sbuf)
+                            nisa.dma_copy(dst=buf[0:nr, :],
+                                          src=ekv_loc[r0 : r0 + nr, c0 : c0 + cw])
+                            nisa.dma_copy(dst=ekv[r0 : r0 + nr, rk * e_out + c0 : rk * e_out + c0 + cw],
+                                          src=buf[0:nr, :])
+            nisa.core_barrier(data=ekv, cores=(0, 1))
+        else:
+            ekv = nl.ndarray((Tp, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv")
+            proj(emb_sum, Tp, e_in, e_wkv, ekv, e_out)
+            nisa.core_barrier(data=ekv, cores=(0, 1))
         for r0, nr in mine:
             engram_gate_tile(r0, nr, strm, ekv, e_qk, stream0, hc, dim)
         nisa.core_barrier(data=stream0, cores=(0, 1))

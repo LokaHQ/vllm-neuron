@@ -103,6 +103,8 @@ def main():
                     help="give every rank the slice a TP=64 rank holds (8 heads, 1 o_group, "
                          "4 index heads) instead of 1/N of the model; the reference is built "
                          "from the same slices, so the check stays exact")
+    ap.add_argument("--engram-tp", action="store_true",
+                    help="shard replicated e_wkv across the world's attention group")
     args = ap.parse_args()
     ratio, src, idx_src, use_engram, use_tap = layer_kernel.ARCH[args.arch]
 
@@ -122,6 +124,11 @@ def main():
     L = T // B
     max_pos = max(4096, args.start + 37 * B + L + 64)
     p = make_params(cfg, rank, idx_world, heads, ngroups, n_local, max_pos)
+    if args.engram_tp and use_engram:
+        gs = torch.Generator().manual_seed(4242)
+        p["e_wkv"], p["e_wkv_s"] = fp8_pack(
+            (torch.randn(dim * (hc + 1), 24 * 256, generator=gs) * 0.03).to(torch.bfloat16)
+        )
 
     # One shared input stream and cache contents on every rank (seed 0).
     g0 = torch.Generator().manual_seed(0)
@@ -224,6 +231,12 @@ def main():
     ccache_dev = ccache_in.to("neuron:0")
     kcache_dev = kcache_in.to("neuron:0")
     pkv_dev, psc_dev = pool_kv.to("neuron:0"), pool_score.to("neuron:0")
+    e_wkv_full = kb16(p["e_wkv"], p["e_wkv_s"])
+    if args.engram_tp and use_engram and world > 1:
+        ec = e_wkv_full.shape[1] // world
+        e_wkv_in = e_wkv_full[:, rank * ec : (rank + 1) * ec].contiguous()
+    else:
+        e_wkv_in = e_wkv_full
     named = dict(
         stream=x, pre_mix=pre_mix,
         hca_fn_t=p["hca_fn"].t().contiguous(), hca_base=p["hca_base"].reshape(1, -1),
@@ -246,7 +259,7 @@ def main():
         index_k_cache=kcache_dev, ix_wq_b=kb16(p["ix_wq_b"], p["ix_wq_b_s"]),
         ix_wproj_t=p["ix_wproj"].t().float().contiguous(), clen=idx.clen,
         hash_ids=hash_ids, etable=etable, erow_start=erow_start,
-        e_wkv=kb16(p["e_wkv"], p["e_wkv_s"]), e_qk=p["e_qk"].reshape(1, -1),
+        e_wkv=e_wkv_in, e_qk=p["e_qk"].reshape(1, -1),
         gate_w_t=p["gate_w"].t().float().contiguous(), gate_b=p["gate_b"].reshape(1, -1),
         expert_lo=torch.tensor([[float(p["expert_lo"])]]), live=torch.tensor([[float(T)]]),
         w1=kmajor4(p["w1"]), s1=kmajor4(p["s1"]), w3=kmajor4(p["w3"]), s3=kmajor4(p["s3"]),

@@ -346,8 +346,9 @@ def _layer(a, arch, phase):
         e_in = ncol * ehd
         e_out = e_wkv.shape[1]
         e_full = (hc + 1) * dim
+        attn_w = len(a["groups_attn"][0])
         e_tp = e_out < e_full
-        assert not e_tp or e_out * len(a["groups_attn"][0]) == e_full, (e_out, e_full)
+        assert not e_tp or attn_w == 1 or e_out * attn_w == e_full, (e_out, attn_w, e_full)
         stream0 = nl.ndarray((T, width), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="stream0")
         emb = nl.ndarray((R, e_in), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="emb")
         emb_sum = nl.ndarray((R, e_in), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="emb_sum")
@@ -368,7 +369,38 @@ def _layer(a, arch, phase):
             ekv = nl.ndarray((R, e_full), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv")
             proj(emb_sum, R, e_in, e_wkv, ekv_loc, e_out)
             nisa.core_barrier(data=ekv_loc, cores=(0, 1))
-            ncc.all_gather(srcs=[ekv_loc], dsts=[ekv], replica_group=rg_attn, collective_dim=1)
+            if attn_w > 1:
+                ekv_ag = nl.ndarray((attn_w * R, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm,
+                                    name="ekv_ag")
+                ncc.all_gather(srcs=[ekv_loc], dsts=[ekv_ag], replica_group=rg_attn,
+                               collective_dim=0)
+                # unpack [attn_w * R, e_out] -> [R, attn_w * e_out] across both cores
+                for r0, nr in all_tiles:
+                    for rk in range(attn_w):
+                        if rk % CORES != pid:
+                            continue
+                        for c0 in range(0, e_out, 1024):
+                            cw = min(1024, e_out - c0)
+                            buf = nl.ndarray((PT, cw), dtype=nl.bfloat16, buffer=nl.sbuf)
+                            nisa.dma_copy(dst=buf[0:nr, :],
+                                          src=ekv_ag[rk * R + r0 : rk * R + r0 + nr, c0 : c0 + cw])
+                            nisa.dma_copy(dst=ekv[r0 : r0 + nr, rk * e_out + c0 : rk * e_out + c0 + cw],
+                                          src=buf[0:nr, :])
+            else:
+                # world=1 timing bench (e_wkv sliced to 1/8): replicate into ekv for the gate
+                nrep = e_full // e_out
+                for r0, nr in all_tiles:
+                    for rk in range(nrep):
+                        if rk % CORES != pid:
+                            continue
+                        for c0 in range(0, e_out, 1024):
+                            cw = min(1024, e_out - c0)
+                            buf = nl.ndarray((PT, cw), dtype=nl.bfloat16, buffer=nl.sbuf)
+                            nisa.dma_copy(dst=buf[0:nr, :],
+                                          src=ekv_loc[r0 : r0 + nr, c0 : c0 + cw])
+                            nisa.dma_copy(dst=ekv[r0 : r0 + nr, rk * e_out + c0 : rk * e_out + c0 + cw],
+                                          src=buf[0:nr, :])
+            nisa.core_barrier(data=ekv, cores=(0, 1))
         else:
             ekv = nl.ndarray((R, e_out), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ekv")
             proj(emb_sum, R, e_in, e_wkv, ekv, e_out)

@@ -149,6 +149,10 @@ def build_inputs(args, cfg):
         from deepseek_v41 import mk_model
 
         named.update(mk_model.shared_slices(named["sh_w1"], named["sh_w3"], named["sh_w2"], 8, 0))
+    if getattr(args, "engram_tp", 0):
+        # Rank 0's 1/8 slice of e_wkv `[6144, 3200]` (39.3 MB vs 314.6 MB).
+        w = named["e_wkv"]
+        named["e_wkv"] = w[:, : w.shape[1] // TP64_ATTN_WORLD].contiguous()
     if getattr(args, "moe", "ep64") == "tp8":
         # The TP8EP8 decode MoE a TP=64 rank runs at <= DEEPSEEK_V41_MOE_TP8_MAX_SEQS
         # sequences (`mk_tp8.build`): rank 0's 54 chunk records -- chunk 0 of each of its
@@ -207,6 +211,8 @@ def main():
                     help="pass the rank's shared-expert slice (default: 1 with the tuned "
                          "kernels, which the deployment runs that way; 0 with "
                          "DEEPSEEK_V41_MK_TUNED=0, as the 2026-10-25 profile ran)")
+    ap.add_argument("--engram-tp", type=int, choices=(0, 1), default=0,
+                    help="shard e_wkv 8 ways (314.6 MB -> 39.3 MB, `DEEPSEEK_V41_ENGRAM_TP=1`)")
     ap.add_argument("--moe", default="ep64", choices=("ep64", "tp8"),
                     help="decode MoE layout: ep64 (6 whole experts a rank; > 4 sequences) or "
                          "tp8 (TP8EP8 chunk records, what <= 4 sequences run, `kernels/moe_tp8`)")
