@@ -59,6 +59,7 @@ from .tuned.c2_decode.mk_common import (
     route_topk,
     scatter_rows,
     swiglu_rows,
+    swiglu_sb,
     tiles_of,
 )
 from .tuned.c2_decode.mk_compress import fp8_qdq_exact_tile
@@ -445,36 +446,76 @@ def _draft_b(a):
             nisa.core_barrier(data=pre_f, cores=(0, 1))
             nisa.core_barrier(data=post_f, cores=(0, 1))
             nisa.core_barrier(data=comb_f, cores=(0, 1))
-        # ---- MoE: dense routed experts in SBUF + shared expert fused into cc2_src
-        gemm_fp32(xn2, gate_w_ts[s], logits, kt, dim, n_experts)
+        # ---- MoE: 2-core router + overlapped sh_w1/sh_w3 + dense SBUF routed experts (n_local <= 8)
+        dense_moe = n_local <= 8
+        if pid == 0 and not dense_moe:
+            _zero_pad(xn2, R, Kp, dim)
+            _zero_pad(xn2, Kp, Kp + PT, dim)
+        if not dense_moe:
+            nisa.core_barrier(data=xn2, cores=(0, 1))
+        e_half = n_experts // 2
+        e0, e1 = (0, e_half) if pid == 0 else (e_half, n_experts)
+        gemm_fp32(xn2, gate_w_ts[s], logits, kt_all, dim, n_experts, e0, e1)
+        nisa.core_barrier(data=logits, cores=(0, 1))
+        sh_lo, sh_hi = G.half_cols(inter, pid)
+        if sh_hi > sh_lo:
+            xT2 = G.stage_rows_T(xn2, 0, R, dim, True)
+            g16 = nl.ndarray((PT, sh_hi - sh_lo), dtype=nl.bfloat16, buffer=nl.sbuf)
+            u16 = nl.ndarray((PT, sh_hi - sh_lo), dtype=nl.bfloat16, buffer=nl.sbuf)
+            sh_fin = [G.gemm_wide(xT2, R, dim, F["sh_w1"], None, sh_lo, sh_hi, krow0=s * dim,
+                                  out_sb=g16, defer=True),
+                      G.gemm_wide(xT2, R, dim, F["sh_w3"], None, sh_lo, sh_hi, krow0=s * dim,
+                                  out_sb=u16, defer=True)]
         route_topk(logits, a["gate_b"][s : s + 1], a["expert_lo"], kt, n_experts, topk_e, n_local,
                    ROUTE_SCALE, wexp, live_hbm=live)
+        if sh_hi > sh_lo:
+            for fin in sh_fin:
+                fin()
+        if pid == 0 and not dense_moe:
+            _zero_pad(wexp, R, Kp, n_local, dtype=nl.float32)
+            _zero_pad(wexp, Kp, Kp + PT, n_local, dtype=nl.float32)
         nisa.core_barrier(data=wexp, cores=(0, 1))
-        stacked_s = (
-            [w1[s, e] for e in range(n_local)],
-            [s1[s, e] for e in range(n_local)],
-            [w3[s, e] for e in range(n_local)],
-            [s3[s, e] for e in range(n_local)],
-            [w2[s, e] for e in range(n_local)],
-            [s2[s, e] for e in range(n_local)],
-        )
-        racc = mk_moe.routed_experts_dense(pid, n_local, R, xn2, wexp, stacked_s, None, tag=str(s))
         ocol0, ocol1 = pid * mk_moe.DIM_H, (pid + 1) * mk_moe.DIM_H
-        proj2(xn2, R, dim, [(F["sh_w1"], eg, inter, s * dim), (F["sh_w3"], eu, inter, s * dim)])
-        lo, hi = G.half_cols(inter, pid)
-        swiglu_rows(eg[0:Kp, lo:hi], eu[0:Kp, lo:hi], None, 0, ey[0:Kp, lo:hi], kt_all,
-                    hi - lo, SWIGLU_LIMIT)
-        nisa.core_barrier(data=ey, cores=(0, 1))
         sh_scale = shared_split.scale(inter, len(a["groups_attn"][0]), world)
-        xT3 = G.stage_rows_T(ey, 0, R, inter, True)
-        o32 = nl.ndarray((PT, ocol1 - ocol0), dtype=nl.float32, buffer=nl.sbuf)
-        w2_fin = G.gemm_wide(xT3, R, inter, F["sh_w2"], None, ocol0, ocol1,
-                             out_scale=sh_scale, krow0=s * inter, out_sb=o32, defer=True)
-        for fin in comb_f_fin:
-            fin()
-        w2_fin()
-        nisa.tensor_tensor(dst=o32[0:R, :], data1=racc[0:R, :], data2=o32[0:R, :], op=nl.add)
-        nisa.dma_copy(dst=cc2_src[0:R, ocol0:ocol1], src=o32[0:R, :])
+        if dense_moe:
+            stacked_s = (
+                [w1[s, e] for e in range(n_local)],
+                [s1[s, e] for e in range(n_local)],
+                [w3[s, e] for e in range(n_local)],
+                [s3[s, e] for e in range(n_local)],
+                [w2[s, e] for e in range(n_local)],
+                [s2[s, e] for e in range(n_local)],
+            )
+            racc = mk_moe.routed_experts_dense(pid, n_local, R, xn2, wexp, stacked_s, None, tag=str(s))
+            if sh_hi > sh_lo:
+                swiglu_sb(g16, u16, R, sh_hi - sh_lo, ey, sh_lo, SWIGLU_LIMIT)
+            nisa.core_barrier(data=ey, cores=(0, 1))
+            xT3 = G.stage_rows_T(ey, 0, R, inter, True)
+            o32 = nl.ndarray((PT, ocol1 - ocol0), dtype=nl.float32, buffer=nl.sbuf)
+            w2_fin = G.gemm_wide(xT3, R, inter, F["sh_w2"], None, ocol0, ocol1,
+                                 out_scale=sh_scale, krow0=s * inter, out_sb=o32, defer=True)
+            for fin in comb_f_fin:
+                fin()
+            w2_fin()
+            nisa.tensor_tensor(dst=o32[0:R, :], data1=racc[0:R, :], data2=o32[0:R, :], op=nl.add)
+            nisa.dma_copy(dst=cc2_src[0:R, ocol0:ocol1], src=o32[0:R, :])
+        else:
+            experts = [(w1[s, e], s1[s, e], w3[s, e], s3[s, e], w2[s, e], s2[s, e])
+                       for e in range(n_local)]
+            mk_moe.routed_experts(pid, n_local, Kp, xn2, wexp, experts, eacc, tag=str(s))
+            for fin in comb_f_fin:
+                fin()
+            if sh_hi > sh_lo:
+                swiglu_sb(g16, u16, R, sh_hi - sh_lo, ey, sh_lo, SWIGLU_LIMIT)
+            nisa.core_barrier(data=ey, cores=(0, 1))
+            proj(ey, R, inter, F["sh_w2"], eo32, dim, out_dtype=nl.float32, krow0=s * inter,
+                 out_scale=sh_scale)
+            _add_into(eacc, eo32, kt_all, ocol0, ocol1)
+            nisa.core_barrier(data=eacc, cores=(0, 1))
+            for r0, nr in tiles_of(R, pid):
+                t = nl.ndarray((PT, dim), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=t[0:nr, :], src=eacc[r0 : r0 + nr, :])
+                nisa.dma_copy(dst=cc2_src[r0 : r0 + nr, :], src=t[0:nr, :])
         nisa.core_barrier(data=cc2_src, cores=(0, 1))
         ncc.all_reduce(srcs=[cc2_src], dsts=[cc2_dst], replica_group=rg_world, op=nl.add)
         if stage >= 9:
