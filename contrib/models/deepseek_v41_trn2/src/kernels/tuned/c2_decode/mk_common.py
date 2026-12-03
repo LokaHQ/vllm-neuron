@@ -1430,9 +1430,12 @@ def cast_rows(src_hbm, dst_hbm, tiles, n, dtype, chunk=1024):
 # --------------------------------------------------------------------------- engram
 
 
-def engram_gather(ids_hbm, table_hbm, row_start_hbm, emb_hbm, tiles, ncol, hd, row_width):
+def engram_gather(ids_hbm, table_hbm, row_start_hbm, emb_hbm, tiles, ncol, hd, row_width,
+                  j0=0, j1=None):
     """`emb[t, j*hd:(j+1)*hd] = table[ids[t, j] - row_start]` where the row is this rank's,
-    else 0 -- this rank's contribution to the n-gram rows (summed across ranks after)."""
+    else 0 -- this rank's contribution to the n-gram rows (summed across ranks after).
+    `j0:j1` lets the two cores split the `ncol` columns on decode."""
+    j1 = ncol if j1 is None else j1
     for r0, nr in tiles:
         ids = nl.ndarray((PT, ncol), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=ids[0:nr, :], src=ids_hbm[r0 : r0 + nr, 0:ncol])
@@ -1453,7 +1456,7 @@ def engram_gather(ids_hbm, table_hbm, row_start_hbm, emb_hbm, tiles, ncol, hd, r
                            op1=nl.minimum, operand1=float(row_width - 1))
         cli = nl.ndarray((PT, ncol), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=cli[0:nr, :], src=cl[0:nr, :])
-        for j in range(ncol):
+        for j in range(j0, j1):
             g = nl.ndarray((PT, hd), dtype=nl.bfloat16, buffer=nl.sbuf)
             nisa.dma_copy(dst=g[0:nr, :], src=table_hbm.ap(pattern=[[hd, nr], [1, hd]],
                                                             vector_offset=cli[0:nr, j : j + 1], indirect_dim=0))
@@ -1464,9 +1467,11 @@ def engram_gather(ids_hbm, table_hbm, row_start_hbm, emb_hbm, tiles, ncol, hd, r
             nisa.dma_copy(dst=emb_hbm[r0 : r0 + nr, j * hd : (j + 1) * hd], src=g16[0:nr, :])
 
 
-def engram_gate_tile(r0, nr, h_hbm, kv_hbm, w_hbm, out_hbm, hc, dim, chunk=1024):
+def engram_gate_tile(r0, nr, h_hbm, kv_hbm, w_hbm, out_hbm, hc, dim, chunk=1024, c0=0, c1=None):
     """`kernels.engram_gate.gated_add` for one row tile: `h_hbm[T, hc*dim]` bf16 stream,
-    `kv_hbm[T, (hc+1)*dim]` bf16 (key | value), `w_hbm[1, hc*dim]` fp32 -> `out_hbm`."""
+    `kv_hbm[T, (hc+1)*dim]` bf16 (key | value), `w_hbm[1, hc*dim]` fp32 -> `out_hbm`.
+    `c0:c1` lets the two cores split the `hc` copies on decode."""
+    c1 = hc if c1 is None else c1
     width = hc * dim
     nchunks = dim // chunk
     inv_dim = 1.0 / dim
@@ -1476,7 +1481,7 @@ def engram_gate_tile(r0, nr, h_hbm, kv_hbm, w_hbm, out_hbm, hc, dim, chunk=1024)
         v = nl.ndarray((PT, chunk), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(dst=v[0:nr, :], src=kv_hbm[r0 : r0 + nr, width + j * chunk : width + (j + 1) * chunk])
         vf.append(v)
-    for c in range(hc):
+    for c in range(c0, c1):
         base = c * dim
         hf = nl.ndarray((PT, dim), dtype=nl.float32, buffer=nl.sbuf)
         hsq = ksq = dotp = None
