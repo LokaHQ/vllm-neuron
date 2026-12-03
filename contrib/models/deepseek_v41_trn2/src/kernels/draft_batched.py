@@ -31,14 +31,17 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from . import mk_moe, shared_split
-from .tuned.c2_decode import mk_gemm as G
+from . import shared_split
+from .tuned.c2_decode import mk_gemm as G, mk_moe
 from .draft_kernel import CORES, NEG, ROUTE_SCALE, SWIGLU_LIMIT, _add_into, _log2, _zero_pad
-from .mk_common import (
+from .mk_common import rank_pairs
+from .tuned.c2_decode.mk_common import (
     KTILE,
     PT,
     attn_index_table,
-    attn_token_body,
+    attn_rows_dense,
+    attn_sink_rows,
+    attn_units,
     bcast_row,
     cast_rows,
     cdiv,
@@ -46,18 +49,19 @@ from .mk_common import (
     gather_rows,
     gemm_fp32,
     hc_in_tile,
+    hc_out_dec,
     hc_out_tile,
     load_fn_t,
+    load_freqs,
     norm_rows,
     pad_to,
-    rank_pairs,
     rope_rows,
     route_topk,
     scatter_rows,
     swiglu_rows,
     tiles_of,
 )
-from .mk_compress import fp8_qdq_exact_tile
+from .tuned.c2_decode.mk_compress import fp8_qdq_exact_tile
 
 
 def _draft_b(a):
@@ -133,6 +137,14 @@ def _draft_b(a):
         G.gemm_cols(x, rows_p, k, wk, out, c0, c1, qdq=qdq, out_dtype=out_dtype,
                     out_scale=out_scale, x_col0=x_col0, krow0=krow0)
 
+    def proj2(x, rows_p, k, jobs):
+        """`proj` of one decode tile (`rows_p <= PT`) against several weights `[(wk, out, n, krow0)]`."""
+        xT = G.stage_rows_T(x, 0, rows_p, k, True)
+        for wk, out, n, krow0 in jobs:
+            c0, c1 = G.half_cols(n, pid)
+            if c1 > c0:
+                G.gemm_wide(xT, rows_p, k, wk, out, c0, c1, krow0=krow0)
+
     def kv_qdq(t, nr, n):
         return fp8_qdq_exact_tile(t, nr, n)
 
@@ -159,8 +171,8 @@ def _draft_b(a):
     mx = nl.ndarray((Lp, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="mx")
     mkvr_s = [nl.ndarray((Lp, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name=f"mkvr{s}") for s in range(nstages)]
     mkv_s = [nl.ndarray((Lp, hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name=f"mkv{s}") for s in range(nstages)]
-    e_loc = nl.ndarray((Kp, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="e_loc")
-    e_sum = nl.ndarray((Kp, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="e_sum")
+    e_loc = nl.ndarray((R, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="e_loc")
+    e_sum = nl.ndarray((R, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="e_sum")
     st = nl.ndarray((R, width), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="st")
     st2 = nl.ndarray((R, width), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="st2")
     st3 = nl.ndarray((R, width), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="st3")
@@ -280,19 +292,17 @@ def _draft_b(a):
     nisa.core_barrier(data=win_slots, cores=(0, 1))
 
     # ------------------------------------------------------------------ 1. main_x and the draft embedding
+    fr_m = load_freqs(a["freqs"], row_pos, 0, L)
+    fr_d = load_freqs(a["freqs"], drow_pos, 0, R)
     cast_rows(main_hidden, mh16, lt, main_in, nl.bfloat16)
-    if pid == 0:
-        _zero_pad(mh16, L, Lp, main_in)
     nisa.core_barrier(data=mh16, cores=(0, 1))
-    proj(mh16, Lp, main_in, a["main_proj"], mxr, dim)
+    proj(mh16, L, main_in, a["main_proj"], mxr, dim)
     nisa.core_barrier(data=mxr, cores=(0, 1))
     norm_rows(mxr, a["main_norm_w"], mx, lt, dim, qdq=False, chunk=1024)
-    if pid == 0:
-        _zero_pad(mx, L, Lp, dim)
     nisa.core_barrier(data=mx, cores=(0, 1))
 
     if pid == 0:
-        _zero_pad(e_loc, 0, Kp, dim)
+        _zero_pad(e_loc, 0, R, dim)
         engram_gather(ids_hbm, a["embed_w"], vocab_start, e_loc, kt_all, 1, dim, part)
     nisa.core_barrier(data=e_loc, cores=(0, 1))
     ncc.all_reduce(srcs=[e_loc], dsts=[e_sum], replica_group=rg_world, op=nl.add)
@@ -320,8 +330,8 @@ def _draft_b(a):
     o = nl.ndarray((Kp, heads * hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="o")
     oq = nl.ndarray((Kp, heads * hd), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="oq")
     z = nl.ndarray((Kp, o_lora_total), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="z")
-    cc_src = nl.ndarray((Kp, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc_src")
-    cc_dst = nl.ndarray((Kp, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc_dst")
+    cc_src = nl.ndarray((R, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc_src")
+    cc_dst = nl.ndarray((R, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc_dst")
     attn_out = nl.ndarray((Kp, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="attn_out")
     xn2 = nl.ndarray((Kp + PT, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="xn2")
     logits = nl.ndarray((Kp, n_experts), dtype=nl.float32, buffer=nl.shared_hbm, name="logits")
@@ -331,45 +341,55 @@ def _draft_b(a):
     ey = nl.ndarray((Kp, inter), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ey")
     eo32 = nl.ndarray((Kp, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="eo32")
     eacc = nl.ndarray((Kp + PT, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="eacc")
-    cc2_src = nl.ndarray((Kp, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc2_src")
-    cc2_dst = nl.ndarray((Kp, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc2_dst")
+    cc2_src = nl.ndarray((R, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc2_src")
+    cc2_dst = nl.ndarray((R, dim), dtype=nl.float32, buffer=nl.shared_hbm, name="cc2_dst")
     ffn_out = nl.ndarray((Kp, dim), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="ffn_out")
     live = a["live"]
 
+    hc_part = "mix" if pid == 0 else "norm"
     for s in range(nstages):
         cache = caches[s]
         mkvr, mkv = mkvr_s[s], mkv_s[s]
         # ---- every sequence's main-stream KV for this step, into the stage's window cache
-        proj(mx, Lp, dim, F["wkv"], mkvr, hd, krow0=s * dim)
+        proj(mx, L, dim, F["wkv"], mkvr, hd, krow0=s * dim)
         nisa.core_barrier(data=mkvr, cores=(0, 1))
         norm_rows(mkvr, a["kv_norm_w"][s : s + 1], mkv, lt, hd, qdq=False, chunk=hd)
-        rope_rows(mkv, mkv, lt, hd, hd, 1, a["freqs"], row_pos, inverse=False, qdq=kv_qdq)
+        rope_rows(mkv, mkv, lt, hd, hd, 1, a["freqs"], row_pos, inverse=False, qdq=kv_qdq, cs=fr_m)
         scatter_rows(mkv, write_slots, cache, lt, hd)
         nisa.core_barrier(data=cache, cores=(0, 1))
         nxt_st = st2 if s % 2 == 0 else st3
-        # ---- hc_in (attention)
-        fnT = load_fn_t(hca_fn_ts[s], width, mix)
-        for r0, nr in kt:
-            hc_in_tile(r0, nr, cur_st, cur_pre, fnT, a["hca_base"][s : s + 1], a["hca_scale"][s : s + 1],
-                       a["attn_norm_w"][s : s + 1], hc, dim, mix, xn, pre_a, post_a, comb_a)
-        if pid == 0:
-            _zero_pad(xn, R, Kp, dim)
+        # ---- hc_in (attention): core 0 mix, core 1 norm; defer sinkhorn to core 0's q_norm slack
+        fnT = load_fn_t(hca_fn_ts[s], width, mix) if hc_part != "norm" else None
+        comb_a_fin = []
+        for r0, nr in kt_all:
+            fin = hc_in_tile(r0, nr, cur_st, cur_pre, fnT, a["hca_base"][s : s + 1],
+                             a["hca_scale"][s : s + 1], a["attn_norm_w"][s : s + 1],
+                             hc, dim, mix, xn, pre_a, post_a, comb_a, part=hc_part,
+                             defer_comb=(stage >= 5))
+            if fin is not None:
+                comb_a_fin.append(fin)
         nisa.core_barrier(data=xn, cores=(0, 1))
-        # ---- projections of the draft rows
-        proj(xn, Kp, dim, F["wq_a"], qa, q_lora, krow0=s * dim)
-        proj(xn, Kp, dim, F["wkv"], kvr, hd, krow0=s * dim)
+        if stage < 5:
+            nisa.core_barrier(data=pre_a, cores=(0, 1))
+            nisa.core_barrier(data=post_a, cores=(0, 1))
+            nisa.core_barrier(data=comb_a, cores=(0, 1))
+        # ---- projections of the draft rows (shared staging, live R rows)
+        proj2(xn, R, dim, [(F["wq_a"], qa, q_lora, s * dim), (F["wkv"], kvr, hd, s * dim)])
         nisa.core_barrier(data=qa, cores=(0, 1))
         nisa.core_barrier(data=kvr, cores=(0, 1))
-        norm_rows(qa, a["q_norm_w"][s : s + 1], qr, kt, q_lora, qdq=False, chunk=q_lora)
-        norm_rows(kvr, a["kv_norm_w"][s : s + 1], kvd, kt, hd, qdq=False, chunk=hd)
-        rope_rows(kvd, kvd, kt, hd, hd, 1, a["freqs"], drow_pos, inverse=False, qdq=kv_qdq)
         if pid == 0:
-            _zero_pad(qr, R, Kp, q_lora)
+            norm_rows(qa, a["q_norm_w"][s : s + 1], qr, kt_all, q_lora, qdq=False, chunk=q_lora)
+            for fin in comb_a_fin:
+                fin()
+        else:
+            norm_rows(kvr, a["kv_norm_w"][s : s + 1], kvd, kt_all, hd, qdq=False, chunk=hd)
+            rope_rows(kvd, kvd, kt_all, hd, hd, 1, a["freqs"], drow_pos, inverse=False,
+                      qdq=kv_qdq, cs=fr_d)
         nisa.core_barrier(data=qr, cores=(0, 1))
         nisa.core_barrier(data=kvd, cores=(0, 1))
-        proj(qr, Kp, q_lora, F["wq_b"], q, heads * hd, krow0=s * q_lora)
+        proj(qr, R, q_lora, F["wq_b"], q, heads * hd, krow0=s * q_lora)
         nisa.core_barrier(data=q, cores=(0, 1))
-        rope_rows(q, q, kt, heads * hd, hd, heads, a["freqs"], drow_pos, inverse=False)
+        rope_rows(q, q, kt, heads * hd, hd, heads, a["freqs"], drow_pos, inverse=False, cs=fr_d)
         nisa.core_barrier(data=q, cores=(0, 1))
         # ---- each sequence's slot-table segment: its window, then its draft block's own rows
         for b in range(B):
@@ -382,77 +402,88 @@ def _draft_b(a):
                 nisa.dma_copy(dst=dk[0:K, :], src=kvd[b * K : (b + 1) * K, :])
                 nisa.dma_copy(dst=kvtab[b * ntab_p + win : (b + 1) * ntab_p, :], src=dk[0 : ntab_p - win, :])
             attn_index_table(idx, kt_all, tbase, wvk, win, tbase, tkin, K, kpad)
-            _zero_pad(idx, R, Kp, kpad, dtype=nl.int32)
         nisa.core_barrier(data=q, cores=(0, 1))
         nisa.core_barrier(data=kvtab, cores=(0, 1))
         nisa.core_barrier(data=idx, cores=(0, 1))
-        # ---- attention over the R draft rows
-        sink_t = nl.ndarray((heads, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=sink_t, src=a["attn_sink"][s, 0:heads, 0:1])
-        ntok = cdiv(R, CORES)
-        tok0 = 0 if pid == 0 else R - ntok
-
-        def tok_body(i, tok0=tok0, sink_t=sink_t):
-            attn_token_body(i, tok0, q, kvtab, idx, o, sink_t, heads, hd, kpad, scale)
-
-        nl.fori_loop(0, ntok, tok_body)
+        # ---- dense attention over the R draft rows (ported from Trn3 draft_decode)
+        aunits = attn_units(B, K, heads, pid)
+        if aunits:
+            sinkr = attn_sink_rows(a["attn_sink"], s, heads, max(nt for _, _, nt in aunits))
+        for b, t0, nt in aunits:
+            attn_rows_dense(q, kvtab, idx, o, sinkr, heads, hd, kpad, scale,
+                            b * K + t0, nt, b * ntab_p)
         nisa.core_barrier(data=o, cores=(0, 1))
-        rope_rows(o, oq, kt, heads * hd, hd, heads, a["freqs"], drow_pos, inverse=True, qdq=False)
-        if pid == 0:
-            _zero_pad(oq, R, Kp, heads * hd)
+        rope_rows(o, oq, kt, heads * hd, hd, heads, a["freqs"], drow_pos, inverse=True,
+                  qdq=False, cs=fr_d)
         nisa.core_barrier(data=oq, cores=(0, 1))
         for g in range(ngroups):
-            proj(oq, Kp, g_in, F["wo_a"], z, o_lora_total, x_col0=g * g_in, lo=g * o_lora, hi=(g + 1) * o_lora,
-                 krow0=s * g_in)
+            proj(oq, R, g_in, F["wo_a"], z, o_lora_total, x_col0=g * g_in, lo=g * o_lora,
+                 hi=(g + 1) * o_lora, krow0=s * g_in)
         nisa.core_barrier(data=z, cores=(0, 1))
-        proj(z, Kp, o_lora_total, F["wo_b"], cc_src, dim, out_dtype=nl.float32, krow0=s * o_lora_total)
+        proj(z, R, o_lora_total, F["wo_b"], cc_src, dim, out_dtype=nl.float32,
+             krow0=s * o_lora_total)
         nisa.core_barrier(data=cc_src, cores=(0, 1))
         ncc.all_reduce(srcs=[cc_src], dsts=[cc_dst], replica_group=rg_attn, op=nl.add)
-        cast_rows(cc_dst, attn_out, kt, dim, nl.bfloat16)
-        # ---- hc_out, hc_in (ffn)
-        for r0, nr in kt:
-            hc_out_tile(r0, nr, attn_out, cur_st, post_a, comb_a, nxt_st, hc, dim)
+        if stage >= 5:
+            nisa.core_barrier(data=pre_a, cores=(0, 1))
+            nisa.core_barrier(data=post_a, cores=(0, 1))
+            nisa.core_barrier(data=comb_a, cores=(0, 1))
+        # ---- hc_out (both cores, straight from fp32 cc_dst), hc_in (ffn)
+        hc_out_dec(R, cc_dst, cur_st, post_a, comb_a, nxt_st, hc, dim, pid)
         nisa.core_barrier(data=nxt_st, cores=(0, 1))
-        fnT2 = load_fn_t(hcf_fn_ts[s], width, mix)
-        for r0, nr in kt:
-            hc_in_tile(r0, nr, nxt_st, pre_a, fnT2, a["hcf_base"][s : s + 1], a["hcf_scale"][s : s + 1],
-                       a["ffn_norm_w"][s : s + 1], hc, dim, mix, xn2, pre_f, post_f, comb_f)
-        if pid == 0:
-            _zero_pad(xn2, R, Kp, dim)
-            _zero_pad(xn2, Kp, Kp + PT, dim)
+        fnT2 = load_fn_t(hcf_fn_ts[s], width, mix) if hc_part != "norm" else None
+        comb_f_fin = []
+        for r0, nr in kt_all:
+            fin = hc_in_tile(r0, nr, nxt_st, pre_a, fnT2, a["hcf_base"][s : s + 1],
+                             a["hcf_scale"][s : s + 1], a["ffn_norm_w"][s : s + 1],
+                             hc, dim, mix, xn2, pre_f, post_f, comb_f, part=hc_part,
+                             defer_comb=(stage >= 9))
+            if fin is not None:
+                comb_f_fin.append(fin)
         nisa.core_barrier(data=xn2, cores=(0, 1))
-        # ---- MoE: n_experts routed, top-k, plus the shared expert
+        if stage < 9:
+            nisa.core_barrier(data=pre_f, cores=(0, 1))
+            nisa.core_barrier(data=post_f, cores=(0, 1))
+            nisa.core_barrier(data=comb_f, cores=(0, 1))
+        # ---- MoE: dense routed experts in SBUF + shared expert fused into cc2_src
         gemm_fp32(xn2, gate_w_ts[s], logits, kt, dim, n_experts)
         route_topk(logits, a["gate_b"][s : s + 1], a["expert_lo"], kt, n_experts, topk_e, n_local,
                    ROUTE_SCALE, wexp, live_hbm=live)
-        if pid == 0:
-            _zero_pad(wexp, R, Kp, n_local, dtype=nl.float32)
-            _zero_pad(wexp, Kp, Kp + PT, n_local, dtype=nl.float32)
         nisa.core_barrier(data=wexp, cores=(0, 1))
-        experts = [(w1[s, e], s1[s, e], w3[s, e], s3[s, e], w2[s, e], s2[s, e]) for e in range(n_local)]
-        mk_moe.routed_experts(pid, n_local, Kp, xn2, wexp, experts, eacc, tag=str(s))
+        stacked_s = (
+            [w1[s, e] for e in range(n_local)],
+            [s1[s, e] for e in range(n_local)],
+            [w3[s, e] for e in range(n_local)],
+            [s3[s, e] for e in range(n_local)],
+            [w2[s, e] for e in range(n_local)],
+            [s2[s, e] for e in range(n_local)],
+        )
+        racc = mk_moe.routed_experts_dense(pid, n_local, R, xn2, wexp, stacked_s, None, tag=str(s))
         ocol0, ocol1 = pid * mk_moe.DIM_H, (pid + 1) * mk_moe.DIM_H
-        proj(xn2, Kp, dim, F["sh_w1"], eg, inter, krow0=s * dim)
-        proj(xn2, Kp, dim, F["sh_w3"], eu, inter, krow0=s * dim)
+        proj2(xn2, R, dim, [(F["sh_w1"], eg, inter, s * dim), (F["sh_w3"], eu, inter, s * dim)])
         lo, hi = G.half_cols(inter, pid)
-        swiglu_rows(eg[0:Kp, lo:hi], eu[0:Kp, lo:hi], None, 0, ey[0:Kp, lo:hi], ptiles, hi - lo, SWIGLU_LIMIT)
+        swiglu_rows(eg[0:Kp, lo:hi], eu[0:Kp, lo:hi], None, 0, ey[0:Kp, lo:hi], kt_all,
+                    hi - lo, SWIGLU_LIMIT)
         nisa.core_barrier(data=ey, cores=(0, 1))
-        proj(ey, Kp, inter, F["sh_w2"], eo32, dim, out_dtype=nl.float32, krow0=s * inter,
-             out_scale=shared_split.scale(inter, len(a["groups_attn"][0]), world))
-        _add_into(eacc, eo32, ptiles, ocol0, ocol1)
-        nisa.core_barrier(data=eacc, cores=(0, 1))
-        for r0, nr in tiles_of(Kp, pid):
-            t = nl.ndarray((PT, dim), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=t[0:nr, :], src=eacc[r0 : r0 + nr, :])
-            nisa.dma_copy(dst=cc2_src[r0 : r0 + nr, :], src=t[0:nr, :])
+        sh_scale = shared_split.scale(inter, len(a["groups_attn"][0]), world)
+        xT3 = G.stage_rows_T(ey, 0, R, inter, True)
+        o32 = nl.ndarray((PT, ocol1 - ocol0), dtype=nl.float32, buffer=nl.sbuf)
+        w2_fin = G.gemm_wide(xT3, R, inter, F["sh_w2"], None, ocol0, ocol1,
+                             out_scale=sh_scale, krow0=s * inter, out_sb=o32, defer=True)
+        for fin in comb_f_fin:
+            fin()
+        w2_fin()
+        nisa.tensor_tensor(dst=o32[0:R, :], data1=racc[0:R, :], data2=o32[0:R, :], op=nl.add)
+        nisa.dma_copy(dst=cc2_src[0:R, ocol0:ocol1], src=o32[0:R, :])
         nisa.core_barrier(data=cc2_src, cores=(0, 1))
         ncc.all_reduce(srcs=[cc2_src], dsts=[cc2_dst], replica_group=rg_world, op=nl.add)
-        cast_rows(cc2_dst, ffn_out, kt, dim, nl.bfloat16)
+        if stage >= 9:
+            nisa.core_barrier(data=pre_f, cores=(0, 1))
+            nisa.core_barrier(data=post_f, cores=(0, 1))
+            nisa.core_barrier(data=comb_f, cores=(0, 1))
         out_st = st if s % 2 == 0 else st2
-        for r0, nr in kt:
-            hc_out_tile(r0, nr, ffn_out, nxt_st, post_f, comb_f, out_st, hc, dim)
+        hc_out_dec(R, cc2_dst, nxt_st, post_f, comb_f, out_st, hc, dim, pid)
         nisa.core_barrier(data=out_st, cores=(0, 1))
-        nisa.core_barrier(data=pre_f, cores=(0, 1))
         cur_st, cur_pre = out_st, pre_f
         if stage == s + 1:
             cast_rows(cur_st, dbg[0:R, 0:width], kt, width, nl.float32)
@@ -480,10 +511,8 @@ def _draft_b(a):
             nisa.dma_copy(dst=xh[0:Kp, :], src=y16)
     nisa.core_barrier(data=xh, cores=(0, 1))
     norm_rows(xh, a["fnorm_w"], xhn, kt, dim, qdq=False, chunk=1024)
-    if pid == 0:
-        _zero_pad(xhn, R, Kp, dim)
     nisa.core_barrier(data=xhn, cores=(0, 1))
-    proj(xhn, Kp, dim, head_w, lg, part, qdq=False)
+    proj(xhn, R, dim, head_w, lg, part, qdq=False)
     nisa.core_barrier(data=lg, cores=(0, 1))
     if pid == 0:
         vs1 = bcast_row(vocab_start[0:1, 0:1], 1, PT)

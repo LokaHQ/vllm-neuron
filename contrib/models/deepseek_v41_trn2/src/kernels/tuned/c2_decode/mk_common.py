@@ -402,15 +402,17 @@ def _hc_mix(r0, nr, xg, fnT, base, scale, hc, dim, mix, pre, post, comb, sq_chun
             nisa.nc_matmul(dst=mixp[0:nr, 0:mix], stationary=xTp[0:PT, kb, 0:nr],
                            moving=fnT[0:PT, kb, 0:mix], accumulate=(kb > 0))
     # `tg` k-tiles transposed into one PSUM bank, then widened in one copy
-    tg = max(1, min(kpg, 1024 // nr))
+    # (PSUM `nc_transpose` dst stride must be 4-byte aligned, so pad odd `nr` to even)
+    nr_p = pad_to(nr, 2)
+    tg = max(1, min(kpg, 1024 // nr_p))
     for g in range(hc if not (x2 is not None and _hc_pack_cb(nr, width // PT)) else 0):
         for c0 in range(0, kpg, tg):
             nc = min(tg, kpg - c0)
-            tps = nl.ndarray((PT, tg, nr), dtype=nl.bfloat16, buffer=nl.psum)
+            tps = nl.ndarray((PT, tg, nr_p), dtype=nl.bfloat16, buffer=nl.psum)
             for j in range(nc):
                 c = c0 + j
                 nisa.nc_transpose(dst=tps[0:PT, j, 0:nr], data=xg[g][0:nr, c * PT : (c + 1) * PT])
-            xT = nl.ndarray((PT, tg, nr), dtype=nl.float32, buffer=nl.sbuf)
+            xT = nl.ndarray((PT, tg, nr_p), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_copy(dst=xT[0:PT, 0:nc, 0:nr], src=tps[0:PT, 0:nc, 0:nr])
             for j in range(nc):
                 kb = g * kpg + c0 + j
@@ -772,14 +774,15 @@ def gemm_fp32(x_hbm, w_t_hbm, out_hbm, tiles, k, n, c0=0, c1=None):
         nisa.dma_copy(dst=x[0:nr, :], src=x_hbm[r0 : r0 + nr, 0:k])
         acc = nl.ndarray((PT, nw), dtype=nl.float32, buffer=nl.psum)
         # `tg` k-tiles transposed into one PSUM bank, then widened in one copy
-        tg = max(1, min(nk, 1024 // nr))
+        nr_p = pad_to(nr, 2)
+        tg = max(1, min(nk, 1024 // nr_p))
         for k0 in range(0, nk, tg):
             nc = min(tg, nk - k0)
-            tps = nl.ndarray((PT, tg, nr), dtype=nl.bfloat16, buffer=nl.psum)
+            tps = nl.ndarray((PT, tg, nr_p), dtype=nl.bfloat16, buffer=nl.psum)
             for j in range(nc):
                 kb = k0 + j
                 nisa.nc_transpose(dst=tps[0:PT, j, 0:nr], data=x[0:nr, kb * PT : (kb + 1) * PT])
-            xT = nl.ndarray((PT, tg, nr), dtype=nl.float32, buffer=nl.sbuf)
+            xT = nl.ndarray((PT, tg, nr_p), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_copy(dst=xT[0:PT, 0:nc, 0:nr], src=tps[0:PT, 0:nc, 0:nr])
             for j in range(nc):
                 kb = k0 + j
@@ -1265,6 +1268,108 @@ def attn_token_body(i, tok0, q_hbm, kvtab_hbm, idx_hbm, o_hbm, sink_t, heads, d,
         src=o16[0:heads, :],
         dge_mode=_row_dge(i),
     )
+
+
+def attn_units(B, K, heads, pid, cores=2):
+    """The dense draft attention's work units of core `pid`: `(b, t0, nt)` = draft rows
+    `b * K + t0 .. + nt` of sequence `b`, at most `PT // heads` tokens a unit (one row
+    tile of (token, head) pairs). Sequences are split over the cores; a lone unit is
+    split by tokens."""
+    tmax = max(1, PT // heads)
+    units = [(b, t0, min(tmax, K - t0)) for b in range(B) for t0 in range(0, K, tmax)]
+    if len(units) == 1 and units[0][2] > 1:
+        b, t0, nt = units[0]
+        h = cdiv(nt, 2)
+        units = [(b, t0, h), (b, t0 + h, nt - h)]
+    n0 = cdiv(len(units), cores)
+    return units[0:n0] if pid == 0 else units[n0:]
+
+
+def attn_sink_rows(attn_sink_hbm, s, heads, ntok):
+    """`(ntok * heads, 1)` fp32 SBUF: row `t * heads + h` = the sink of head `h` at stage `s`."""
+    sk = nl.ndarray((ntok * heads, 1), dtype=nl.float32, buffer=nl.sbuf)
+    for t in range(ntok):
+        nisa.dma_copy(dst=sk[t * heads : (t + 1) * heads, 0:1],
+                      src=attn_sink_hbm[s, 0:heads, 0:1])
+    return sk
+
+
+def attn_rows_dense(q_hbm, kvtab_hbm, idx_hbm, o_hbm, sinkr, heads, d, kpad, scale, row0, nt, tb):
+    """Attention of the `nt` draft rows `row0 ..` of one sequence whose slot table is
+    `kvtab_hbm[tb : tb + kpad]` (ported from Trn3 `draft_decode`): the rows' index rows
+    are all `idx[row0]` and map column `j` to table row `tb + j` (or -1, empty), so the
+    keys / values are read and transposed once for all `nt` tokens with the `(token, head)`
+    pairs as one partition tile."""
+    dchunks = d // PT
+    ktiles = kpad // PT
+    n = nt * heads
+    assert n <= PT
+
+    id_i32 = nl.ndarray((1, kpad), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=id_i32, src=idx_hbm[row0 : row0 + 1, 0:kpad])
+    idrow = nl.ndarray((1, kpad), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=idrow, src=id_i32)
+    brow = nl.ndarray((1, kpad), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=brow, data=idrow, op0=nl.less, operand0=0.0,
+                       op1=nl.multiply, operand1=NEG_BOUND)
+    bias_b = nl.broadcast_to(brow, (n, kpad))
+
+    # keys transposed: kT[c][d, j] = kvtab[tb + j, c * 128 + d]; values as is
+    kTs = []
+    for c in range(dchunks):
+        kT = nl.ndarray((PT, kpad), dtype=nl.bfloat16, buffer=nl.sbuf)
+        for kb in range(ktiles):
+            nisa.dma_transpose(
+                dst=kT[0:PT, kb * PT : (kb + 1) * PT],
+                src=kvtab_hbm[tb + kb * PT : tb + (kb + 1) * PT, c * PT : (c + 1) * PT],
+            )
+        kTs.append(kT)
+    vt = nl.ndarray((PT, ktiles, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for kb in range(ktiles):
+        nisa.dma_copy(dst=vt[0:PT, kb, 0:d],
+                      src=kvtab_hbm[tb + kb * PT : tb + (kb + 1) * PT, 0:d])
+
+    qrow = nl.ndarray((n, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=qrow, src=q_hbm.ap(pattern=[[d, n], [1, d]], offset=row0 * heads * d))
+    qps = nl.ndarray((PT, dchunks, n), dtype=nl.bfloat16, buffer=nl.psum)
+    for c in range(dchunks):
+        nisa.nc_transpose(dst=qps[0:PT, c, 0:n], data=qrow[0:n, c * PT : (c + 1) * PT])
+    qt = nl.ndarray((PT, dchunks, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=qt, src=qps)
+
+    acc = nl.ndarray((n, kpad), dtype=nl.float32, buffer=nl.psum)
+    for c in range(dchunks):
+        nisa.nc_matmul(dst=acc, stationary=qt[0:PT, c, 0:n], moving=kTs[c][0:PT, 0:kpad],
+                       accumulate=(c > 0))
+    sc = nl.ndarray((n, kpad), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(
+        dst=sc, data=acc, op0=nl.multiply, operand0=scale, op1=nl.add, operand1=bias_b,
+    )
+
+    neg_max = nl.negative(nl.max(sc[0:n, 0:kpad], axis=1, keepdims=True))
+    p32 = nl.ndarray((n, kpad), dtype=nl.float32, buffer=nl.sbuf)
+    den = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=p32, op=nl.exp, data=sc[0:n, 0:kpad], bias=neg_max, scale=1.0,
+                    reduce_op=nl.add, reduce_res=den)
+    sk = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=sk, op=nl.exp, data=sinkr[0:n, 0:1], bias=neg_max)
+    rcp = nl.ndarray((n, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=rcp, data=nl.add(den, sk))
+    p16 = nl.ndarray((n, kpad), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=p16, src=p32)
+
+    ptps = nl.ndarray((PT, ktiles, n), dtype=nl.bfloat16, buffer=nl.psum)
+    for kb in range(ktiles):
+        nisa.nc_transpose(dst=ptps[0:PT, kb, 0:n], data=p16[0:n, kb * PT : (kb + 1) * PT])
+    pt = nl.ndarray((PT, ktiles, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=pt, src=ptps)
+    acc_o = nl.ndarray((n, d), dtype=nl.float32, buffer=nl.psum)
+    for kb in range(ktiles):
+        nisa.nc_matmul(dst=acc_o, stationary=pt[0:PT, kb, 0:n], moving=vt[0:PT, kb, 0:d],
+                       accumulate=(kb > 0))
+    o16 = nl.ndarray((n, d), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=o16, data=acc_o, op0=nl.multiply, operand0=rcp)
+    nisa.dma_copy(dst=o_hbm.ap(pattern=[[d, n], [1, d]], offset=row0 * heads * d), src=o16)
 
 
 # --------------------------------------------------------------------------- MoE routing
