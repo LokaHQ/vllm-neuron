@@ -111,10 +111,16 @@ from .mk_compress import (
 
 CORES = 2
 #: `DEEPSEEK_V41_SPAN_ATTN` (default 1): a decode step's span attends with all its tokens at once
-#: (`attn_span_body`) where its whole compressed table is at most `SPAN_READ_MAX` rows (a 1k
-#: context); 0 keeps one token at a time. CLOSE, not IDENTICAL: see `attn_span_body`.
+#: (`attn_span_body`) where its whole compressed table is at most `SPAN_READ_MAX` rows (a 2k
+#: context), or `SPAN_READ_MAX_SHORT` (1k) for a span of fewer than `SPAN_ROWS_MIN` rows; 0 keeps
+#: one token at a time. CLOSE, not IDENTICAL: see `attn_span_body`. A span reads its whole table
+#: once where the per-token path reads a top-k a row, so it pays with long spans over short
+#: tables: at 6 rows a span it gains at 2176 rows in every compressed archetype and loses from
+#: ~3200; at 2 rows a span it loses at 1792. Shorter spans are not measured across 1280-2176.
 SPAN_ATTN = os.environ.get("DEEPSEEK_V41_SPAN_ATTN", "1") not in ("", "0")
-SPAN_READ_MAX = 1280
+SPAN_READ_MAX = 2176
+SPAN_ROWS_MIN = 6
+SPAN_READ_MAX_SHORT = 1280
 #: `swiglu_limit`, `routed_scaling_factor`, `num_experts_per_tok`.
 SWIGLU_LIMIT = 10.0
 ROUTE_SCALE = 1.5
@@ -535,8 +541,8 @@ def _layer(a, arch, phase):
                 index_topk_rows(sc_dst, a["clen"], sc16, topk_out, c0, n, read_len, topk, pid)
         topk_src = topk_out
     span_attn = (decode and direct and SPAN_ATTN and win == PT and PT < nwin < 2 * PT and nspans >= CORES
-                 and 0 < topk and topk % 8 == 0 and read_len <= SPAN_READ_MAX and read_len % PT == 0
-                 and L * heads <= PT)
+                 and 0 < topk and topk % 8 == 0 and read_len % PT == 0 and L * heads <= PT
+                 and read_len <= (SPAN_READ_MAX if L >= SPAN_ROWS_MIN else SPAN_READ_MAX_SHORT))
     if span_attn:
         # the span attention reads its tokens' top-k as a membership mask, not as slots
         span_bias = nl.ndarray((T, read_len), dtype=nl.float32, buffer=nl.shared_hbm, name="span_bias")
