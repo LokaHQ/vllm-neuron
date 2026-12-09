@@ -219,17 +219,34 @@ HOST_PROF = (HostProf(int(os.environ.get("DEEPSEEK_V41_HOST_PROF_EVERY", "32")))
 RPC_PROF = RpcProf(HOST_PROF.every) if HOST_PROF is not None else None
 
 
+#: The environment variables the kernel sources read: `DEEPSEEK_V41_SPAN_ATTN`
+#: (`tuned/c2_decode/layer_kernel.py`, traced into the decode kernels),
+#: `DEEPSEEK_V41_MK_TUNED` (`layer_kernel.py`, which module serves a route) and
+#: `NEURON_LOGICAL_NC_CONFIG` (`pp_permute.py`, the logical core the kernels are built for).
+#: `kernel_version()` hashes their values, so a cache built at one setting is not served at
+#: another; `test/unit/test_kernel_key.py` checks that the kernel sources read no others.
+KERNEL_ENV = ("DEEPSEEK_V41_SPAN_ATTN", "DEEPSEEK_V41_MK_TUNED", "NEURON_LOGICAL_NC_CONFIG")
+
+
+def kernel_sources() -> list[str]:
+    """The files `kernel_version()` hashes: every kernel module and `mk_host.py`."""
+    files = sorted(glob.glob(os.path.join(_HERE, "kernels", "**", "*.py"), recursive=True))
+    return files + [os.path.join(_HERE, "mk_host.py")]
+
+
 @functools.lru_cache(maxsize=None)
 def kernel_version() -> int:
-    """A hash of every kernel source file, folded into the kernels' constant
-    `flags`: the NKI compile caches key a kernel on its *own* function source,
-    so an edit to a helper module would otherwise be served a stale NEFF."""
+    """A hash of every kernel source file and of `KERNEL_ENV`, folded into the kernels'
+    constant `flags`: the NKI compile caches key a kernel on its *own* function source,
+    so an edit to a helper module, or a switch the kernels read at import, would
+    otherwise be served a stale NEFF. An unset variable hashes apart from an empty one:
+    `DEEPSEEK_V41_SPAN_ATTN` unset is on, empty is off."""
     h = hashlib.sha256()
-    files = sorted(glob.glob(os.path.join(_HERE, "kernels", "**", "*.py"), recursive=True))
-    files += [os.path.join(_HERE, "mk_host.py")]
-    for path in files:
+    for path in kernel_sources():
         with open(path, "rb") as fh:
             h.update(fh.read())
+    for name in KERNEL_ENV:
+        h.update(repr((name, os.environ.get(name))).encode())
     return int.from_bytes(h.digest()[:4], "little") & 0x7FFFFFFF
 
 
