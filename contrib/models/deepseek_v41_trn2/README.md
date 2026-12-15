@@ -429,3 +429,9 @@ components are the exact check. `probe_*.py` are the device probes of the
 hardware features the kernels rely on (dynamic loops, `nonzero_with_count`,
 `dma_compute`, in-kernel collectives over rank groups, the GpSimd top-k).
 `test/module/` is a placeholder; the accuracy test above is the gate.
+
+To time a layer kernel or the drafter at the shapes one TP=64 rank runs, on a single
+core of any Trn2 instance, and to check that a kernel change keeps the old outputs:
+`bench_layer.py` / `bench_draft.py` (`--save-out`), `diff_outputs.py`, `devtime.py`
+and `compile64.py`. The [kernel report](test/performance/KERNEL_REPORT.md) lists the
+commands and the 2026-11-28 kernel changes measured with them.

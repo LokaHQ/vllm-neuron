@@ -31,8 +31,8 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from . import mk_gemm as G
 from . import mk_moe, shared_split
+from .tuned.c2_decode import mk_gemm as G
 from .draft_kernel import CORES, NEG, ROUTE_SCALE, SWIGLU_LIMIT, _add_into, _log2, _zero_pad
 from .mk_common import (
     KTILE,
@@ -93,6 +93,11 @@ def _draft_b(a):
     w1, s1, w3, s3, w2, s2 = a["w1"], a["s1"], a["w3"], a["s3"], a["w2"], a["s2"]
     n_local = w1.shape[1]
     inter = a["sh_w1"].shape[2]
+    # Each stacked `[3, k, n]` weight as one `[3 * k, n]`, stage s from row `s * k`
+    # (`proj(..., krow0=)`): the tuned GEMMs read a weight through an access pattern,
+    # which would not see the offset of a `w[s]` view.
+    F = {n: a[n].reshape((nstages * a[n].shape[1], a[n].shape[2]))
+         for n in ("wkv", "wq_a", "wq_b", "wo_a", "wo_b", "sh_w1", "sh_w3", "sh_w2")}
     kpad = pad_to(win + K, KTILE)
     ntab_p = pad_to(win + K, PT)
     head_w, mk_embed_w, mk_head_w, conf_w = a["head_w"], a["mk_embed_w"], a["mk_head_w"], a["conf_w"]
@@ -119,14 +124,14 @@ def _draft_b(a):
     lt = tiles_of(L, pid)
 
     def proj(x, rows_p, k, wk, out, n, qdq=True, out_dtype=nl.bfloat16, out_scale=1.0,
-             x_col0=0, lo=0, hi=None):
+             x_col0=0, lo=0, hi=None, krow0=0):
         """A GEMM over one tile of rows, split by output columns across the cores."""
         hi = n if hi is None else hi
         tiles = (hi - lo) // PT
         h = (tiles + 1) // 2
         c0, c1 = (lo, lo + h * PT) if pid == 0 else (lo + h * PT, hi)
         G.gemm_cols(x, rows_p, k, wk, out, c0, c1, qdq=qdq, out_dtype=out_dtype,
-                    out_scale=out_scale, x_col0=x_col0)
+                    out_scale=out_scale, x_col0=x_col0, krow0=krow0)
 
     def kv_qdq(t, nr, n):
         return fp8_qdq_exact_tile(t, nr, n)
@@ -335,7 +340,7 @@ def _draft_b(a):
         cache = caches[s]
         mkvr, mkv = mkvr_s[s], mkv_s[s]
         # ---- every sequence's main-stream KV for this step, into the stage's window cache
-        proj(mx, Lp, dim, wkv[s], mkvr, hd)
+        proj(mx, Lp, dim, F["wkv"], mkvr, hd, krow0=s * dim)
         nisa.core_barrier(data=mkvr, cores=(0, 1))
         norm_rows(mkvr, a["kv_norm_w"][s : s + 1], mkv, lt, hd, qdq=False, chunk=hd)
         rope_rows(mkv, mkv, lt, hd, hd, 1, a["freqs"], row_pos, inverse=False, qdq=kv_qdq)
@@ -351,8 +356,8 @@ def _draft_b(a):
             _zero_pad(xn, R, Kp, dim)
         nisa.core_barrier(data=xn, cores=(0, 1))
         # ---- projections of the draft rows
-        proj(xn, Kp, dim, wq_a[s], qa, q_lora)
-        proj(xn, Kp, dim, wkv[s], kvr, hd)
+        proj(xn, Kp, dim, F["wq_a"], qa, q_lora, krow0=s * dim)
+        proj(xn, Kp, dim, F["wkv"], kvr, hd, krow0=s * dim)
         nisa.core_barrier(data=qa, cores=(0, 1))
         nisa.core_barrier(data=kvr, cores=(0, 1))
         norm_rows(qa, a["q_norm_w"][s : s + 1], qr, kt, q_lora, qdq=False, chunk=q_lora)
@@ -362,7 +367,7 @@ def _draft_b(a):
             _zero_pad(qr, R, Kp, q_lora)
         nisa.core_barrier(data=qr, cores=(0, 1))
         nisa.core_barrier(data=kvd, cores=(0, 1))
-        proj(qr, Kp, q_lora, wq_b[s], q, heads * hd)
+        proj(qr, Kp, q_lora, F["wq_b"], q, heads * hd, krow0=s * q_lora)
         nisa.core_barrier(data=q, cores=(0, 1))
         rope_rows(q, q, kt, heads * hd, hd, heads, a["freqs"], drow_pos, inverse=False)
         nisa.core_barrier(data=q, cores=(0, 1))
@@ -397,9 +402,10 @@ def _draft_b(a):
             _zero_pad(oq, R, Kp, heads * hd)
         nisa.core_barrier(data=oq, cores=(0, 1))
         for g in range(ngroups):
-            proj(oq, Kp, g_in, wo_a[s], z, o_lora_total, x_col0=g * g_in, lo=g * o_lora, hi=(g + 1) * o_lora)
+            proj(oq, Kp, g_in, F["wo_a"], z, o_lora_total, x_col0=g * g_in, lo=g * o_lora, hi=(g + 1) * o_lora,
+                 krow0=s * g_in)
         nisa.core_barrier(data=z, cores=(0, 1))
-        proj(z, Kp, o_lora_total, wo_b[s], cc_src, dim, out_dtype=nl.float32)
+        proj(z, Kp, o_lora_total, F["wo_b"], cc_src, dim, out_dtype=nl.float32, krow0=s * o_lora_total)
         nisa.core_barrier(data=cc_src, cores=(0, 1))
         ncc.all_reduce(srcs=[cc_src], dsts=[cc_dst], replica_group=rg_attn, op=nl.add)
         cast_rows(cc_dst, attn_out, kt, dim, nl.bfloat16)
@@ -426,12 +432,12 @@ def _draft_b(a):
         experts = [(w1[s, e], s1[s, e], w3[s, e], s3[s, e], w2[s, e], s2[s, e]) for e in range(n_local)]
         mk_moe.routed_experts(pid, n_local, Kp, xn2, wexp, experts, eacc, tag=str(s))
         ocol0, ocol1 = pid * mk_moe.DIM_H, (pid + 1) * mk_moe.DIM_H
-        proj(xn2, Kp, dim, a["sh_w1"][s], eg, inter)
-        proj(xn2, Kp, dim, a["sh_w3"][s], eu, inter)
+        proj(xn2, Kp, dim, F["sh_w1"], eg, inter, krow0=s * dim)
+        proj(xn2, Kp, dim, F["sh_w3"], eu, inter, krow0=s * dim)
         lo, hi = G.half_cols(inter, pid)
         swiglu_rows(eg[0:Kp, lo:hi], eu[0:Kp, lo:hi], None, 0, ey[0:Kp, lo:hi], ptiles, hi - lo, SWIGLU_LIMIT)
         nisa.core_barrier(data=ey, cores=(0, 1))
-        proj(ey, Kp, inter, a["sh_w2"][s], eo32, dim, out_dtype=nl.float32,
+        proj(ey, Kp, inter, F["sh_w2"], eo32, dim, out_dtype=nl.float32, krow0=s * inter,
              out_scale=shared_split.scale(inter, len(a["groups_attn"][0]), world))
         _add_into(eacc, eo32, ptiles, ocol0, ocol1)
         nisa.core_barrier(data=eacc, cores=(0, 1))

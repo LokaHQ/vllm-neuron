@@ -111,12 +111,16 @@ def main():
     # ---- inputs shared by every rank (seed 0) --------------------------------------
     g0 = torch.Generator().manual_seed(0)
     main_hidden = torch.randn(L, 3 * dim, generator=g0) * 1.5
-    num_slots = 64 * block_size
+    # enough blocks for every position this step writes (prefill-sized L); at least the
+    # 16 blocks / 64 blocks of slots the short cells always used, so their inputs are unchanged
+    assert start + L + K < max_pos, f"positions up to {start + L + K} exceed max_pos {max_pos}"
+    nblk = max(16, -(-(start + L + K) // block_size))
+    num_slots = max(64, nblk) * block_size
     caches = []
     for s in range(3):
         c = (torch.randn(num_slots, hd, generator=g0) * 0.3).to(torch.bfloat16)
         caches.append(M.act_quant_dequant(c, 32))
-    table = torch.arange(16)
+    table = torch.arange(nblk)
     row_pos = torch.arange(start, start + L)
     write_slots = mk_host.slots_of(table, row_pos, block_size)
     draft_pos = start + tap

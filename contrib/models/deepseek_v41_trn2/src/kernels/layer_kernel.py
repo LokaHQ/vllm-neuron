@@ -870,12 +870,15 @@ KERNELS = {
 #: archetype is served by the package whose entry was fastest while bit-exact on that
 #: archetype's own recorded cases (2026-10-29: every archetype and phase, four configs
 #: each). `(arch, phase) -> package`:
+#:
+#: Decode now takes c2_decode for every archetype. Since the shared expert was split over
+#: the attention group (6cdc40d), c2_decode is the faster package for the six archetypes
+#: that were on c1_decode too, and bit-identical to it (and to the shared kernel), on a
+#: TP=64 rank's shapes: trn2.3xlarge, 2026-11-27, device time at bs1 1.22-1.56x (EP64)
+#: and 1.22-1.43x (TP8EP8) a kernel, ~6.5 ms of a 40-layer step.
 TUNED_ROUTES = {
     **{(arch, "prefill"): "c1_prefill" for arch in ARCH},
-    **{(arch, "decode"): "c1_decode" for arch in ARCH},
-    ("c2", "decode"): "c2_decode",
-    ("c2_source_engram", "decode"): "c2_decode",
-    ("c1_source", "decode"): "c2_decode",
+    **{(arch, "decode"): "c2_decode" for arch in ARCH},
 }
 TUNED_PACKAGES = tuple(sorted(
     d for d in os.listdir(os.path.join(os.path.dirname(__file__), "tuned"))
